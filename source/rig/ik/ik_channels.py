@@ -1603,7 +1603,7 @@ def _can_skip_refine(obj, plans, samples):
     return True
 
 
-def _refine_match_samples(context, obj, plans, samples, nudged_frames):
+def _refine_match_samples(context, obj, plans, samples, nudged_frames, interpolation='LINEAR'):
     """Select which frames actually need evaluated offset refinement, then refine."""
     from ...anim import fcurve_bulk
     if _can_skip_refine(obj, plans, samples):
@@ -1614,7 +1614,7 @@ def _refine_match_samples(context, obj, plans, samples, nudged_frames):
             return
     else:
         subset = samples
-    refined = _StoredSink(obj, fcurve_bulk.PoseKeyWriter(obj))
+    refined = _StoredSink(obj, fcurve_bulk.PoseKeyWriter(obj, interpolation=interpolation))
     _refine_offsets(context, obj, plans, subset, writer=refined)
     refined.flush()
 
@@ -1655,7 +1655,7 @@ def _owned_match_bones(plans):
     return owned
 
 
-def _linear_match_curves(obj, plans):
+def _linear_match_curves(obj, plans, relinearize=True):
     from ...anim import fcurve_bulk
     from ...anim.fcurve_compat import get_all_action_fcurves
     action = obj.animation_data.action if obj.animation_data else None
@@ -1668,10 +1668,11 @@ def _linear_match_curves(obj, plans):
               for plan in plans}
     for curve in get_all_action_fcurves(action, id_type='OBJECT'):
         if curve.data_path.startswith(stored):
-            fcurve_bulk.set_interpolation(curve, 'LINEAR')
+            if relinearize:
+                fcurve_bulk.set_interpolation(curve, 'LINEAR')
             # Kept out of the Graph Editor so they do not crowd the control's own curves.
             curve.hide = True
-        elif curve.data_path.startswith(paths) or curve.data_path in angles:
+        elif relinearize and (curve.data_path.startswith(paths) or curve.data_path in angles):
             fcurve_bulk.set_interpolation(curve, 'LINEAR')
 
 
@@ -2059,12 +2060,13 @@ def clean_animation(obj, limbs='BOTH', tolerance=1e-4):
 
 
 def match(context, obj, limbs='BOTH', entire=True, key=True, clean=False, _batch=False,
-          _fast=True, _targets=None):
+          _fast=True, _targets=None, interpolation=None):
     """Match IK to FK 1:1: FK rotations on the solver, controls where FK puts them."""
     from .. import create_animation_rig as rig
     from ...anim.layers import anim_layers_compat
     from . import ik_match_fast
     from ...anim import fcurve_bulk
+    mode = interpolation or ('LINEAR' if entire else 'BEZIER')
     ensure(obj, context, limbs)
     jobs = [job for job in chains(obj, limbs) if _targets is None or job[2] in _targets]
     if not jobs:
@@ -2097,11 +2099,11 @@ def match(context, obj, limbs='BOTH', entire=True, key=True, clean=False, _batch
                     context.view_layer.update()
                     samples[frame] = {name: obj.pose.bones[name].matrix.copy() for name in names}
             if key:
-                writer = _StoredSink(obj, fcurve_bulk.PoseKeyWriter(obj))
+                writer = _StoredSink(obj, fcurve_bulk.PoseKeyWriter(obj, interpolation=mode))
                 nudged_frames = _write_match(obj, plans, samples, writer)
                 writer.flush()
-                _refine_match_samples(context, obj, plans, samples, nudged_frames)
-                _linear_match_curves(obj, plans)
+                _refine_match_samples(context, obj, plans, samples, nudged_frames, interpolation=mode)
+                _linear_match_curves(obj, plans, relinearize=(entire and mode == 'LINEAR'))
             else:
                 _write_match(obj, plans, {original: samples[original]}, _StoredSink(obj))
                 _refine_offsets(context, obj, plans, {original: samples[original]})

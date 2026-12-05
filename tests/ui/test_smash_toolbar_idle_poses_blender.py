@@ -18,12 +18,16 @@ wm = bpy.context.window_manager
 
 class Layout:
     def __init__(self):
-        self.calls, self.buttons, self.lists, self.props = [], [], [], []
+        self.calls, self.buttons, self.lists, self.props, self.menus = [], [], [], [], []
 
     def operator(self, idname, text=None, icon=None, **kwargs):
         self.calls.append('operator')
         self.buttons.append((idname, text))
         return SimpleNamespace(index=0, action='', group='', idname='', props='')
+
+    def menu(self, idname, text=None, icon=None, **kwargs):
+        self.calls.append('menu')
+        self.menus.append((idname, text, icon))
 
     def prop(self, data, name, **kwargs):
         self.calls.append('prop')
@@ -66,6 +70,23 @@ assert popup.calls.count('prop') >= 4, popup.calls  # three pose options + searc
 # not a switched-on option toggle, or the popup opens off to the side.
 ssp.idle_pose_include_trans = True
 assert popup.props[0] == 'sub_toolbar_menu_open', popup.props
+assert not popup.menus  # hidden when fewer than two folders are loaded
+
+# When multiple animation folders are loaded, the Idle Poses popup shows the folder picker.
+ssp.animation_import_folders.clear()
+ssp.animation_import_folders.add().path = '/mods/FighterA'
+ssp.animation_import_folders.add().path = '/mods/FighterB'
+ssp.animation_import_folder_path = '/mods/FighterA'
+ssp.idle_pose_folder_path = '/mods/FighterB'
+popup_with_folders = Layout()
+toolbar.SUB_PT_toolbar_poses.draw(SimpleNamespace(layout=popup_with_folders), bpy.context)
+assert popup_with_folders.menus == [('SUB_MT_idle_pose_folders', 'Folder: FighterB', 'FILE_FOLDER')], popup_with_folders.menus
+ssp.idle_pose_folder_path = ''
+ssp.animation_import_folder_path = ''
+ssp.animation_import_folders.clear()
+ssp.idle_pose_list.clear()
+for name in ('a00wait1', 'a02run', 'a05squatwait'):
+    ssp.idle_pose_list.add().name = name
 
 # Clicking a pose (in the strip or the popup) applies it through the library's own Apply.
 rig = bpy.data.objects.new('Rig', bpy.data.armatures.new('Rig'))

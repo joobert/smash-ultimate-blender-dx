@@ -117,6 +117,8 @@ def ensure_fighter_raw_anim_directory(directory: str) -> bool:
 
 
 def get_anim_folder_path(ssp) -> str:
+    if getattr(ssp, "animation_export_folder_path", ""):
+        return ssp.animation_export_folder_path
     if getattr(ssp, "animation_import_folder_path", ""):
         return ssp.animation_import_folder_path
     if ssp.last_anim_import_dir:
@@ -128,6 +130,7 @@ def get_anim_folder_path(ssp) -> str:
 
 def get_suggested_raw_anim_directory(ssp) -> str | None:
     for candidate in (
+        getattr(ssp, "animation_export_folder_path", ""),
         getattr(ssp, "animation_import_folder_path", ""),
         ssp.last_anim_import_dir,
         ssp.last_anim_export_dir,

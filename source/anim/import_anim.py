@@ -44,6 +44,8 @@ if TYPE_CHECKING:
     from ..core.blender_property_extensions import SubSceneProperties
 
 ANIM_FOLDER_KEY = "sub_anim_import_folder"
+ANIM_EXPORT_FOLDER_KEY = "sub_anim_export_folder"
+ANIM_IDLE_POSE_FOLDER_KEY = "sub_idle_pose_folder"
 _last_anim_sync_ptr = 0
 _anim_sync_busy = False
 _anim_import_depth = 0
@@ -130,18 +132,47 @@ def bind_anim_folder_to_armature(armature, folder, ssp=None):
         return
     try:
         armature[ANIM_FOLDER_KEY] = folder or ''
+        export_folder = getattr(ssp, 'animation_export_folder_path', '') if ssp is not None else ''
+        idle_folder = getattr(ssp, 'idle_pose_folder_path', '') if ssp is not None else ''
         if ssp is not None:
+            armature[ANIM_EXPORT_FOLDER_KEY] = export_folder or ''
+            armature[ANIM_IDLE_POSE_FOLDER_KEY] = idle_folder or ''
             paths = [item.path for item in ssp.animation_import_folders]
         else:
             try:
                 paths = list(json.loads(armature.get('sub_anim_import_folders', '[]')))
             except (TypeError, ValueError):
                 paths = []
-        if folder and folder not in paths:
-            paths.append(folder)
+        for candidate in (folder, export_folder, idle_folder):
+            if candidate and candidate not in paths:
+                paths.append(candidate)
         armature['sub_anim_import_folders'] = json.dumps(paths)
     except Exception:
         pass
+
+
+def anim_export_folder_for_armature(armature):
+    if armature is None:
+        return ""
+    folder = armature.get(ANIM_EXPORT_FOLDER_KEY, "") or ""
+    if folder:
+        return folder
+    data = getattr(armature, "data", None)
+    if data is not None:
+        return data.get(ANIM_EXPORT_FOLDER_KEY, "") or ""
+    return ""
+
+
+def idle_pose_folder_for_armature(armature):
+    if armature is None:
+        return ""
+    folder = armature.get(ANIM_IDLE_POSE_FOLDER_KEY, "") or ""
+    if folder:
+        return folder
+    data = getattr(armature, "data", None)
+    if data is not None:
+        return data.get(ANIM_IDLE_POSE_FOLDER_KEY, "") or ""
+    return ""
 
 
 def anim_folder_for_armature(armature):
@@ -190,6 +221,8 @@ def sync_anim_importer_to_active(context=None, force=False, armature=None):
         if scene.sub_anim_folder_owner != obj:
             save_visible_animation_folders(context)
         folder = anim_folder_for_armature(obj)
+        export_folder = anim_export_folder_for_armature(obj)
+        idle_folder = idle_pose_folder_for_armature(obj)
         try:
             paths = json.loads(obj.get('sub_anim_import_folders', '[]'))
         except (TypeError, ValueError):
@@ -197,8 +230,13 @@ def sync_anim_importer_to_active(context=None, force=False, armature=None):
         scene.sub_anim_folder_owner = None
         ssp.animation_import_folders.clear()
         ssp.animation_import_folder_path = ''
+        ssp.animation_export_folder_path = export_folder
+        ssp.idle_pose_folder_path = idle_folder
         for path in paths:
             remember_animation_folder(ssp, path)
+        for extra in (export_folder, idle_folder):
+            if extra:
+                remember_animation_folder(ssp, extra)
         fill_animation_import_list(ssp, folder)
         ssp.raw_animation_import_folder_path = ''
         refresh_raw_animation_import_list(ssp)

@@ -486,6 +486,15 @@ class SUB_PT_toolbar_poses(_ToolbarPanel, Panel):
         bottom.label(text=name, icon="ARMATURE_DATA")
         bottom.prop(wm, "sub_toolbar_menu_open", text="", icon="DOWNARROW_HLT", toggle=True)
         top.label(text="Click a pose to apply it", icon="ARMATURE_DATA")
+        from ..anim.tools.idle_pose_library import (
+            SUB_MT_idle_pose_folders,
+            available_idle_pose_folders,
+            effective_idle_pose_folder,
+        )
+        if len(available_idle_pose_folders(ssp)) > 1:
+            active_folder = effective_idle_pose_folder(ssp)
+            folder = Path(active_folder).name or active_folder
+            top.menu(SUB_MT_idle_pose_folders.bl_idname, text=f"Folder: {folder}", icon="FILE_FOLDER")
         options = top.row(align=True)
         options.prop(ssp, "idle_pose_include_trans", text="Trans", toggle=True)
         options.prop(ssp, "idle_pose_mirrored", text="Mirrored", toggle=True)

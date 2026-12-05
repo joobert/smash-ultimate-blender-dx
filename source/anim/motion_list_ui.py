@@ -255,7 +255,12 @@ class SUB_OP_load_motion_list(bpy.types.Operator):
 def _probe_path(context):
     """Stand-in animation path used to detect the motion list before an export."""
     ssp = context.scene.sub_scene_properties
-    folder = ssp.animation_import_folder_path or ssp.last_anim_export_dir or ssp.last_anim_import_dir
+    folder = (
+        getattr(ssp, 'animation_export_folder_path', '')
+        or ssp.animation_import_folder_path
+        or ssp.last_anim_export_dir
+        or ssp.last_anim_import_dir
+    )
     return Path(bpy.path.abspath(folder or '//')) / 'probe.nuanmb'
 
 

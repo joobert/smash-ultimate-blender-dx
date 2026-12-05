@@ -502,17 +502,18 @@ def _match_slice_seconds():
 
 
 def match_animation(context, obj, start, end, include_fingers=False, match_ik=True, fingers_only=False,
-                    _creation_limbs=None, only_bones=None):
+                    _creation_limbs=None, only_bones=None, interpolation='LINEAR'):
     result=None
     for event in match_animation_steps(context,obj,start,end,include_fingers,match_ik,fingers_only,
-                                       _creation_limbs=_creation_limbs,only_bones=only_bones):
+                                       _creation_limbs=_creation_limbs,only_bones=only_bones,
+                                       interpolation=interpolation):
         if event[0]=='done':
             result=event[1]
     return result
 
 
 def match_animation_steps(context, obj, start, end, include_fingers=False, match_ik=True, fingers_only=False,
-                          _creation_limbs=None, only_bones=None):
+                          _creation_limbs=None, only_bones=None, interpolation='LINEAR'):
     from .component_workflow import definitions
     from ..ik import ik_channels, ik_match_fast
     from ...anim.layers import anim_layers_compat
@@ -710,7 +711,7 @@ def match_animation_steps(context, obj, start, end, include_fingers=False, match
                 ev=_update(context,obj)
                 for n,output,root,chain in isolated_jobs:
                     isolated_offsets[n]=component_native.relative(ev.pose.bones[root.name].matrix,ev.pose.bones[output.name].matrix)
-            writer=PoseKeyWriter(obj)
+            writer=PoseKeyWriter(obj, interpolation=interpolation)
             choices=PoseKeyWriter(obj,interpolation='CONSTANT')
             # Parent-first offsets: child targets must see the corrected parent.
             ordered=sorted(owners,key=lambda n:len(obj.pose.bones[n].parent_recursive))

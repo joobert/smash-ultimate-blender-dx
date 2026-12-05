@@ -472,6 +472,17 @@ class SubSceneProperties(PropertyGroup):
         default="",
         update=_update_idle_pose_folder,
     )
+    animation_export_folder_path: StringProperty(
+        name="Animation Export Folder Path",
+        description="Target folder for exporting animations (defaults to the active import folder until changed)",
+        default="",
+    )
+    idle_pose_folder_path: StringProperty(
+        name="Idle Pose Folder Path",
+        description="Folder used to load predefined idle poses (defaults to the active import folder until changed)",
+        default="",
+        update=_update_idle_pose_folder,
+    )
     animation_import_files: CollectionProperty(
         name="Animation Import Files",
         description="List of found animations for imported model",

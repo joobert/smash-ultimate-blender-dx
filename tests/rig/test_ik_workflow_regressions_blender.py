@@ -159,9 +159,41 @@ with tempfile.TemporaryDirectory() as directory:
     actual_idle = {n:obj.pose.bones[n].matrix.copy() for n in path}
     compare({3:expected_idle},{3:actual_idle},'idle pose IK match')
     # The default (no ik_enabled) detects the IK controls and matches them too.
-    result, message = idle.apply_pose_with_options(bpy.context,json.dumps(pose))
+    # Pre-existing Bezier keys on IK curves must stay Bezier, and every pose-bone key written at
+    # frame 3 (FK + IK, even when overwriting LINEAR keys or when Blender's default pref is LINEAR)
+    # must end up BEZIER.
+    fc_compat = importlib.import_module(MODULE + '.source.anim.fcurve_compat')
+    hand_ik_path = obj.pose.bones['HandIKL'].path_from_id() + '.location'
+    fk_bone_name = next(n for n in pose if n in obj.pose.bones)
+    fk_path = obj.pose.bones[fk_bone_name].path_from_id() + '.location'
+    for fc in fc_compat.get_all_action_fcurves(obj.animation_data.action, id_type='OBJECT'):
+        if fc.data_path == hand_ik_path:
+            for kp in fc.keyframe_points:
+                if round(kp.co.x) == 1:
+                    kp.interpolation = 'BEZIER'
+        elif fc.data_path == fk_path:
+            for kp in fc.keyframe_points:
+                if round(kp.co.x) == 3:
+                    kp.interpolation = 'LINEAR'
+    old_pref_interp = bpy.context.preferences.edit.keyframe_new_interpolation_type
+    bpy.context.preferences.edit.keyframe_new_interpolation_type = 'LINEAR'
+    try:
+        result, message = idle.apply_pose_with_options(bpy.context,json.dumps(pose))
+    finally:
+        bpy.context.preferences.edit.keyframe_new_interpolation_type = old_pref_interp
     assert result == {'FINISHED'}, message
     compare({3:expected_idle},{3:{n:obj.pose.bones[n].matrix.copy() for n in path}},'idle pose IK auto-detect')
+    all_curves = list(fc_compat.get_all_action_fcurves(obj.animation_data.action, id_type='OBJECT'))
+    hand_ik_curves = [fc for fc in all_curves if fc.data_path == hand_ik_path]
+    fk_curves = [fc for fc in all_curves if fc.data_path == fk_path]
+    assert hand_ik_curves and fk_curves
+    for fc in hand_ik_curves:
+        by_frame = {round(kp.co.x): kp.interpolation for kp in fc.keyframe_points}
+        assert by_frame.get(1) == 'BEZIER', f'Existing Bezier key at frame 1 was overwritten: {by_frame}'
+        assert by_frame.get(3) == 'BEZIER', f'Idle pose IK key at frame 3 should be BEZIER: {by_frame}'
+    for fc in fk_curves:
+        by_frame = {round(kp.co.x): kp.interpolation for kp in fc.keyframe_points}
+        assert by_frame.get(3) == 'BEZIER', f'Idle pose FK key at frame 3 should be BEZIER: {by_frame}'
     matched = capture()
 assert obj.animation_data.action == original
 assert mutes == [c.mute for pb in obj.pose.bones for c in pb.constraints]

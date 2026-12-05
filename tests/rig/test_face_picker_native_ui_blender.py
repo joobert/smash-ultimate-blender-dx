@@ -168,3 +168,81 @@ with (
     assert face.open_face_picker_window(context) == (None, False)
     assert not main.screen and not opener.screen
 print('Picker asks Blender to create and reuse a child window')
+
+# Compact default window geometry, clamping, and saved-rect restoration.
+x, y, w, h = face._compute_picker_window_rect(
+    owner_rect=(0, 0, 1920, 1080),
+    work_area=(0, 0, 1920, 1040),
+    ui_scale=1.0,
+    saved_rect=None,
+    frame_overhead=(16, 39),
+)
+assert w == 380 + 16 and h == 640 + 39, (x, y, w, h)
+assert x == 20 and y == 105, (x, y)
+
+# Restores a valid saved rect clamped inside the work area.
+rx, ry, rw, rh = face._compute_picker_window_rect(
+    owner_rect=(0, 0, 1920, 1080),
+    work_area=(0, 0, 1280, 720),
+    ui_scale=1.0,
+    saved_rect=(1100, 500, 420, 560),
+    frame_overhead=(16, 39),
+)
+assert rw == 420 and rh == 560 and rx + rw <= 1280 and ry + rh <= 720, (rx, ry, rw, rh)
+
+# Falls back to default if saved rect is too small.
+fx, fy, fw, fh = face._compute_picker_window_rect(
+    owner_rect=(0, 0, 1920, 1080),
+    work_area=(0, 0, 1920, 1040),
+    ui_scale=1.0,
+    saved_rect=(10, 10, 80, 80),
+    frame_overhead=(16, 39),
+)
+assert fw == 380 + 16 and fh == 640 + 39
+
+# Soft stay-in-front pin toggle and scrollbar + narrow layout checks.
+assert face._picker_stay_in_front is True
+with patch.object(face, '_apply_picker_stay_in_front') as apply_pin:
+    assert face._apply_picker_hit(bpy.context, {'kind': 'pin'}) is True
+    assert face._picker_stay_in_front is False
+    assert face._apply_picker_hit(bpy.context, {'kind': 'pin'}) is True
+    assert face._picker_stay_in_front is True
+    assert apply_pin.call_count == 2
+
+with patch.object(face.gpu, 'state', state), patch.object(face, '_draw_rect', rectangle), \
+     patch.object(face, '_draw_label', lambda text, *args: labels.append(text)), \
+     patch.object(face, '_ui_shader', lambda: Shader()), \
+     patch.object(face, 'batch_for_shader', lambda *args, **kwargs: Batch()):
+    picker.active_mode = 'BONE'
+    face._draw_picker_canvas(bpy.context, SimpleNamespace(width=260, height=520), picker)
+    hits_by_kind = {hit['kind']: hit for hit in face._picker_hits}
+    assert {'pin', 'tab_vis', 'tab_bone', 'keyframes', 'select_affected_bones', 'organize_by',
+            'columns_minus', 'columns_plus', 'scrollbar'} <= set(hits_by_kind), set(hits_by_kind)
+    # Narrow window wraps Select Affected Bones onto its own row below Keyframes.
+    assert hits_by_kind['select_affected_bones']['y'] < hits_by_kind['keyframes']['y']
+    assert hits_by_kind['scrollbar']['max_scroll'] > 0
+    for kind in ('pin', 'tab_vis', 'tab_bone', 'organize_by', 'columns_minus', 'columns_plus'):
+        hit = hits_by_kind[kind]
+        assert hit['x'] >= 0 and hit['x'] + hit['w'] <= 261, (kind, hit)
+
+# Texture cache invalidates cleanly on clear.
+face._texture_cache[('dummy', 64, 64)] = object()
+face._clear_texture_cache()
+assert not face._texture_cache
+
+# Inline sort dropdown opens/selects/closes cleanly without stealing OS focus.
+assert face._sort_menu_open is False
+assert face._apply_picker_hit(bpy.context, {'kind': 'organize_by'}) is True
+assert face._sort_menu_open is True
+with patch.object(face.gpu, 'state', state), patch.object(face, '_draw_rect', rectangle), \
+     patch.object(face, '_draw_label', lambda text, *args: labels.append(text)), \
+     patch.object(face, '_ui_shader', lambda: Shader()), \
+     patch.object(face, 'batch_for_shader', lambda *args, **kwargs: Batch()):
+    face._draw_picker_canvas(bpy.context, SimpleNamespace(width=360, height=600), picker)
+    sort_opts = {h['id'] for h in face._picker_hits if h['kind'] == 'organize_option'}
+    assert sort_opts == {'MOVE', 'ALPHABETICAL', 'SIDE'}, sort_opts
+assert face._apply_picker_hit(bpy.context, {'kind': 'organize_option', 'id': 'SIDE'}) is True
+assert picker.organize_by == 'SIDE'
+assert face._sort_menu_open is False
+picker.organize_by = 'MOVE'
+print('Reworked window geometry, pin toggle, scrollbar, inline sort menu, and narrow layout tests passed')

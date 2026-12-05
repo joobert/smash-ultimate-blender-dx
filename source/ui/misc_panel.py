@@ -179,7 +179,16 @@ class SUB_PT_animation_tools(Panel):
 
         # Only show content if expanded
         if ssp.idle_pose_library_expanded:
-            box.label(text=ssp.animation_import_folder_path or 'No active animation folder', icon='FILE_FOLDER')
+            from ..anim.tools.idle_pose_library import SUB_MT_idle_pose_folders, effective_idle_pose_folder
+            idle_folder = effective_idle_pose_folder(ssp)
+            if idle_folder or len(ssp.animation_import_folders) > 0:
+                folder_row = box.row()
+                folder_row.menu(
+                    SUB_MT_idle_pose_folders.bl_idname,
+                    text=f"Folder: {idle_folder}" if idle_folder else "Folder: (Select)",
+                )
+            else:
+                box.label(text='No active animation folder', icon='FILE_FOLDER')
             # Checkboxes
             row = box.row(align=True)
             row.prop(ssp, "idle_pose_include_trans", text="Include Trans Bone")

@@ -3,6 +3,7 @@ import json
 import math
 import os
 import re
+import sys
 import traceback
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -31,6 +32,11 @@ LEGACY_TOML_NAME = "face_picker.toml"
 IMAGE_DIR_NAME = "face_picker"
 PICKER_FILE_VERSION = 2
 DEFAULT_CAMERA_SIZE = 500
+PICKER_WINDOW_TITLE = "Easy Facial Animation"
+DEFAULT_PICKER_WIDTH = 380
+DEFAULT_PICKER_HEIGHT = 640
+MIN_PICKER_WIDTH = 260
+MIN_PICKER_HEIGHT = 320
 HEAD_BONE_NAMES = ("HeadN", "Head", "FaceN", "NeckN")
 FACE_MESH_HINTS = (
     "eye", "mouth", "face", "blink", "head", "brow",
@@ -347,6 +353,7 @@ def load_preview_image(filepath, image_name):
     existing = bpy.data.images.get(image_name)
     if existing is not None:
         bpy.data.images.remove(existing)
+    _clear_texture_cache()
     image = bpy.data.images.load(str(path), check_existing=False)
     image.name = image_name
     try:
@@ -919,6 +926,7 @@ def cancel_expression_update(picker):
 
 @bpy.app.handlers.persistent
 def _discard_loaded_expression_updates(_):
+    _clear_gpu_caches()
     for armature in bpy.data.armatures:
         picker = armature.sub_face_picker
         if armature.library is None and picker.updating_expression_id:
@@ -1055,6 +1063,7 @@ def replace_expression_thumbnail(expr, image, arma):
         bpy.data.images.remove(previous)
     if image is not None:
         image.name = expression_image_name(arma, expr.expression_id)
+    _clear_texture_cache()
 
 
 def clear_expressions(picker):
@@ -1068,6 +1077,7 @@ def clear_expressions(picker):
     picker.expressions.clear()
     picker.active_expression_index = 0
     picker.active_expression_id = ""
+    _clear_texture_cache()
 
 
 def add_tracks_to_expression(expr, track_names):
@@ -1218,6 +1228,7 @@ def register():
 
 def unregister():
     _remove_draw_handler()
+    _clear_gpu_caches()
     if _discard_loaded_expression_updates in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_discard_loaded_expression_updates)
 
@@ -1226,9 +1237,393 @@ _picker_armature_name = ""
 _picker_scroll = 0.0
 _picker_hits = []
 _picker_hover = None
+_picker_hover_key = None
 _draw_handler = None
 _canvas_modal_running = False
 _canvas_generation = 0
+
+# Window geometry & soft stay-in-front state (never uses system-wide HWND_TOPMOST).
+_picker_hwnd = 0
+_picker_owner_hwnd = 0
+_picker_stay_in_front = True
+_saved_picker_rect = None
+_scrollbar_drag = None
+_sort_menu_open = False
+
+# Cached GPU resources so resizing / scrolling / hovering allocates almost nothing per frame.
+_shader_cache = {}
+_unit_quad_batch = None
+_unit_quad_shader = None
+_unit_uv_quad_batch = None
+_unit_uv_quad_shader = None
+_texture_cache = {}
+_TEXTURE_CACHE_LIMIT = 256
+_win32_api_cache = None
+
+_GWL_STYLE = -16
+_GWL_EXSTYLE = -20
+_GWLP_HWNDPARENT = -8
+_WS_CAPTION = 0x00C00000
+_WS_EX_NOACTIVATE = 0x08000000
+_HWND_TOP = 0
+_HWND_NOTOPMOST = -2
+_SWP_NOSIZE = 0x0001
+_SWP_NOMOVE = 0x0002
+_SWP_NOZORDER = 0x0004
+_SWP_NOACTIVATE = 0x0010
+_SWP_FRAMECHANGED = 0x0020
+_SW_RESTORE = 9
+_MONITOR_DEFAULTTONEAREST = 2
+
+
+def _clear_texture_cache():
+    _texture_cache.clear()
+
+
+def _clear_gpu_caches():
+    global _unit_quad_batch, _unit_quad_shader, _unit_uv_quad_batch, _unit_uv_quad_shader
+    _shader_cache.clear()
+    _texture_cache.clear()
+    _unit_quad_batch = None
+    _unit_quad_shader = None
+    _unit_uv_quad_batch = None
+    _unit_uv_quad_shader = None
+
+
+def _win32_user32():
+    global _win32_api_cache
+    if sys.platform != "win32" or getattr(bpy.app, "background", False):
+        return None
+    if _win32_api_cache is not None:
+        return _win32_api_cache
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        class _MONITORINFO(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wt.DWORD),
+                ("rcMonitor", wt.RECT),
+                ("rcWork", wt.RECT),
+                ("dwFlags", wt.DWORD),
+            ]
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.IsWindow.argtypes = [wt.HWND]
+        user32.IsWindow.restype = wt.BOOL
+        user32.IsWindowVisible.argtypes = [wt.HWND]
+        user32.IsWindowVisible.restype = wt.BOOL
+        user32.IsIconic.argtypes = [wt.HWND]
+        user32.IsIconic.restype = wt.BOOL
+        user32.GetForegroundWindow.argtypes = []
+        user32.GetForegroundWindow.restype = wt.HWND
+        user32.GetActiveWindow.argtypes = []
+        user32.GetActiveWindow.restype = wt.HWND
+        user32.SetActiveWindow.argtypes = [wt.HWND]
+        user32.SetActiveWindow.restype = wt.HWND
+        user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wt.DWORD
+        user32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+        user32.GetWindowRect.restype = wt.BOOL
+        user32.GetClientRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+        user32.GetClientRect.restype = wt.BOOL
+        user32.SetWindowPos.argtypes = [
+            wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint
+        ]
+        user32.SetWindowPos.restype = wt.BOOL
+        user32.SetWindowTextW.argtypes = [wt.HWND, wt.LPCWSTR]
+        user32.SetWindowTextW.restype = wt.BOOL
+        user32.GetWindowTextW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
+        user32.ShowWindow.restype = wt.BOOL
+        user32.BringWindowToTop.argtypes = [wt.HWND]
+        user32.BringWindowToTop.restype = wt.BOOL
+        user32.MonitorFromWindow.argtypes = [wt.HWND, wt.DWORD]
+        user32.MonitorFromWindow.restype = wt.HMONITOR
+        user32.GetMonitorInfoW.argtypes = [wt.HMONITOR, ctypes.POINTER(_MONITORINFO)]
+        user32.GetMonitorInfoW.restype = wt.BOOL
+
+        get_long_ptr = getattr(user32, "GetWindowLongPtrW", None) or user32.GetWindowLongW
+        set_long_ptr = getattr(user32, "SetWindowLongPtrW", None) or user32.SetWindowLongW
+        get_long_ptr.argtypes = [wt.HWND, ctypes.c_int]
+        get_long_ptr.restype = ctypes.c_ssize_t
+        set_long_ptr.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_ssize_t]
+        set_long_ptr.restype = ctypes.c_ssize_t
+
+        _win32_api_cache = (ctypes, wt, user32, _MONITORINFO, get_long_ptr, set_long_ptr)
+        return _win32_api_cache
+    except Exception:
+        return None
+
+
+def _win32_process_hwnds():
+    api = _win32_user32()
+    if api is None:
+        return []
+    ctypes, wt, user32, _mi, get_long_ptr, _set_ptr = api
+    pid = os.getpid()
+    hwnds = []
+
+    @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    def _enum(hwnd, _lparam):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        proc_id = wt.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(proc_id))
+        if proc_id.value == pid:
+            style = int(get_long_ptr(hwnd, _GWL_STYLE) or 0)
+            if (style & _WS_CAPTION) == _WS_CAPTION:
+                hwnds.append(int(hwnd))
+        return True
+
+    try:
+        user32.EnumWindows(_enum, 0)
+    except Exception:
+        return []
+    return hwnds
+
+
+def _hwnd_is_valid(hwnd):
+    api = _win32_user32()
+    if api is None or not hwnd:
+        return False
+    _ctypes, _wt, user32, _mi, _get_ptr, _set_ptr = api
+    try:
+        return bool(user32.IsWindow(int(hwnd)))
+    except Exception:
+        return False
+
+
+def _win32_window_rect(hwnd):
+    api = _win32_user32()
+    if api is None or not _hwnd_is_valid(hwnd):
+        return None
+    ctypes, wt, user32, _mi, _get_ptr, _set_ptr = api
+    rect = wt.RECT()
+    if not user32.GetWindowRect(int(hwnd), ctypes.byref(rect)):
+        return None
+    return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+
+
+def _win32_frame_overhead(hwnd):
+    api = _win32_user32()
+    if api is None or not _hwnd_is_valid(hwnd):
+        return (16, 39)
+    ctypes, wt, user32, _mi, _get_ptr, _set_ptr = api
+    win_rect = wt.RECT()
+    client_rect = wt.RECT()
+    if not user32.GetWindowRect(int(hwnd), ctypes.byref(win_rect)):
+        return (16, 39)
+    if not user32.GetClientRect(int(hwnd), ctypes.byref(client_rect)):
+        return (16, 39)
+    frame_w = max((win_rect.right - win_rect.left) - (client_rect.right - client_rect.left), 0)
+    frame_h = max((win_rect.bottom - win_rect.top) - (client_rect.bottom - client_rect.top), 0)
+    return (int(frame_w), int(frame_h))
+
+
+def _win32_work_area(hwnd):
+    api = _win32_user32()
+    if api is None or not _hwnd_is_valid(hwnd):
+        return None
+    ctypes, _wt, user32, monitor_info_cls, _get_ptr, _set_ptr = api
+    monitor = user32.MonitorFromWindow(int(hwnd), _MONITOR_DEFAULTTONEAREST)
+    if not monitor:
+        return None
+    info = monitor_info_cls()
+    info.cbSize = ctypes.sizeof(monitor_info_cls)
+    if not user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+        return None
+    rc = info.rcWork
+    return (int(rc.left), int(rc.top), int(rc.right), int(rc.bottom))
+
+
+def _compute_picker_window_rect(owner_rect, work_area, ui_scale=1.0, saved_rect=None, frame_overhead=(16, 39)):
+    """Compute a compact, screen-clamped (x, y, width, height) for the picker window."""
+    scale = max(float(ui_scale or 1.0), 0.5)
+    frame_w, frame_h = frame_overhead
+    min_w = int(round(MIN_PICKER_WIDTH * scale)) + frame_w
+    min_h = int(round(MIN_PICKER_HEIGHT * scale)) + frame_h
+
+    if work_area is not None:
+        w_left, w_top, w_right, w_bottom = work_area
+    elif owner_rect is not None:
+        w_left, w_top, w_right, w_bottom = owner_rect
+    else:
+        w_left, w_top, w_right, w_bottom = (0, 0, 1920, 1080)
+
+    work_w = max(w_right - w_left, min_w)
+    work_h = max(w_bottom - w_top, min_h)
+
+    if saved_rect is not None and len(saved_rect) == 4:
+        sx, sy, sw, sh = (int(v) for v in saved_rect)
+        if sw >= min_w and sh >= min_h:
+            w = min(sw, work_w)
+            h = min(sh, work_h)
+            x = min(max(sx, w_left), w_right - w)
+            y = min(max(sy, w_top), w_bottom - h)
+            return (x, y, w, h)
+
+    target_w = int(round(DEFAULT_PICKER_WIDTH * scale)) + frame_w
+    target_h = int(round(DEFAULT_PICKER_HEIGHT * scale)) + frame_h
+
+    if owner_rect is not None:
+        o_left, o_top, o_right, o_bottom = owner_rect
+        owner_w = max(o_right - o_left, min_w)
+        owner_h = max(o_bottom - o_top, min_h)
+        max_w = max(min_w, int(round(owner_w * 0.36)))
+        max_h = max(min_h, int(round(owner_h * 0.74)))
+        w = min(target_w, max_w, work_w)
+        h = min(target_h, max_h, work_h)
+        x = o_left + int(round(20 * scale))
+        y = o_top + int(round(105 * scale))
+    else:
+        w = min(target_w, work_w)
+        h = min(target_h, work_h)
+        x = w_left + int(round(24 * scale))
+        y = w_top + int(round(105 * scale))
+
+    x = min(max(x, w_left), w_right - w)
+    y = min(max(y, w_top), w_bottom - h)
+    return (int(x), int(y), int(w), int(h))
+
+
+def _apply_picker_window_title(hwnd):
+    api = _win32_user32()
+    if api is None or not _hwnd_is_valid(hwnd):
+        return False
+    ctypes, _wt, user32, _mi, _get_ptr, _set_ptr = api
+    try:
+        buf = ctypes.create_unicode_buffer(128)
+        user32.GetWindowTextW(int(hwnd), buf, 128)
+        if buf.value == PICKER_WINDOW_TITLE:
+            return True
+        return bool(user32.SetWindowTextW(int(hwnd), PICKER_WINDOW_TITLE))
+    except Exception:
+        return False
+
+
+def _apply_picker_stay_in_front(hwnd, owner_hwnd, stay_in_front):
+    """Toggle soft stay-in-front using Windows window ownership (never system-wide HWND_TOPMOST).
+
+    When pinned above Blender, also sets WS_EX_NOACTIVATE so clicking options or
+    expressions inside the picker never steals focus from Blender's main window
+    (letting the user click the timeline / 3D viewport in one click without refocusing).
+    """
+    api = _win32_user32()
+    if api is None or not _hwnd_is_valid(hwnd):
+        return False
+    _ctypes, _wt, user32, _mi, get_long_ptr, set_long_ptr = api
+    try:
+        exstyle = int(get_long_ptr(int(hwnd), _GWL_EXSTYLE) or 0)
+        if stay_in_front and _hwnd_is_valid(owner_hwnd) and int(owner_hwnd) != int(hwnd):
+            if int(get_long_ptr(int(hwnd), _GWLP_HWNDPARENT)) != int(owner_hwnd):
+                set_long_ptr(int(hwnd), _GWLP_HWNDPARENT, int(owner_hwnd))
+            if not (exstyle & _WS_EX_NOACTIVATE):
+                set_long_ptr(int(hwnd), _GWL_EXSTYLE, exstyle | _WS_EX_NOACTIVATE)
+            user32.SetWindowPos(
+                int(hwnd), _HWND_TOP, 0, 0, 0, 0,
+                _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE | _SWP_FRAMECHANGED,
+            )
+            if int(user32.GetActiveWindow() or 0) == int(hwnd):
+                user32.SetActiveWindow(int(owner_hwnd))
+            return True
+        if not stay_in_front:
+            if int(get_long_ptr(int(hwnd), _GWLP_HWNDPARENT)) != 0:
+                set_long_ptr(int(hwnd), _GWLP_HWNDPARENT, 0)
+            if exstyle & _WS_EX_NOACTIVATE:
+                set_long_ptr(int(hwnd), _GWL_EXSTYLE, exstyle & ~_WS_EX_NOACTIVATE)
+            user32.SetWindowPos(
+                int(hwnd), _HWND_NOTOPMOST, 0, 0, 0, 0,
+                _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE | _SWP_FRAMECHANGED,
+            )
+            return True
+    except Exception:
+        return False
+    return False
+
+
+def _remember_picker_window_rect():
+    global _saved_picker_rect
+    api = _win32_user32()
+    if api is None or not _hwnd_is_valid(_picker_hwnd):
+        return
+    _ctypes, _wt, user32, _mi, _get_ptr, _set_ptr = api
+    try:
+        if user32.IsIconic(int(_picker_hwnd)):
+            return
+    except Exception:
+        return
+    rect = _win32_window_rect(_picker_hwnd)
+    if rect is None:
+        return
+    left, top, right, bottom = rect
+    w = right - left
+    h = bottom - top
+    if w >= MIN_PICKER_WIDTH and h >= MIN_PICKER_HEIGHT:
+        _saved_picker_rect = (left, top, w, h)
+
+
+def _configure_new_picker_win32(context, before_hwnds, invoking_hwnd):
+    global _picker_hwnd, _picker_owner_hwnd
+    api = _win32_user32()
+    if api is None:
+        return
+    _ctypes, _wt, user32, _mi, get_long_ptr, _set_ptr = api
+    after_hwnds = _win32_process_hwnds()
+    new_hwnds = [h for h in after_hwnds if h not in before_hwnds]
+    if not new_hwnds:
+        return
+    fg = int(user32.GetForegroundWindow() or 0)
+    hwnd = fg if fg in new_hwnds else new_hwnds[0]
+    if not _hwnd_is_valid(hwnd):
+        return
+    _picker_hwnd = hwnd
+
+    native_owner = 0
+    try:
+        native_owner = int(get_long_ptr(int(hwnd), _GWLP_HWNDPARENT) or 0)
+    except Exception:
+        native_owner = 0
+    if _hwnd_is_valid(native_owner) and native_owner != hwnd:
+        _picker_owner_hwnd = native_owner
+    elif _hwnd_is_valid(invoking_hwnd) and invoking_hwnd != hwnd:
+        _picker_owner_hwnd = invoking_hwnd
+
+    ui_scale = getattr(getattr(getattr(context, "preferences", None), "system", None), "ui_scale", 1.0) or 1.0
+    owner_rect = _win32_window_rect(_picker_owner_hwnd) if _hwnd_is_valid(_picker_owner_hwnd) else None
+    work_area = _win32_work_area(_picker_owner_hwnd or hwnd)
+    frame_overhead = _win32_frame_overhead(hwnd)
+    x, y, w, h = _compute_picker_window_rect(
+        owner_rect, work_area, ui_scale=ui_scale,
+        saved_rect=_saved_picker_rect, frame_overhead=frame_overhead,
+    )
+    try:
+        user32.SetWindowPos(int(hwnd), 0, x, y, w, h, _SWP_NOZORDER | _SWP_NOACTIVATE)
+    except Exception:
+        pass
+    _apply_picker_window_title(hwnd)
+    _apply_picker_stay_in_front(hwnd, _picker_owner_hwnd, _picker_stay_in_front)
+
+
+def _focus_existing_picker_win32(context):
+    api = _win32_user32()
+    if api is None or not _hwnd_is_valid(_picker_hwnd):
+        return
+    _ctypes, _wt, user32, _mi, _get_ptr, _set_ptr = api
+    try:
+        if user32.IsIconic(int(_picker_hwnd)):
+            user32.ShowWindow(int(_picker_hwnd), _SW_RESTORE)
+        _apply_picker_window_title(_picker_hwnd)
+        if _picker_stay_in_front:
+            user32.SetWindowPos(
+                int(_picker_hwnd), _HWND_TOP, 0, 0, 0, 0,
+                _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE,
+            )
+        else:
+            user32.BringWindowToTop(int(_picker_hwnd))
+    except Exception:
+        pass
 
 
 def _is_picker_screen(screen):
@@ -1244,10 +1639,12 @@ def _region_is_open(region):
 def _hide_area_regions(area, window=None, region_types=()):
     window = window or getattr(bpy.context, "window", None)
     screen = getattr(window, "screen", None) if window is not None else None
+    closed_any = False
     for region_type in region_types:
         for region in area.regions:
             if region.type != region_type or not _region_is_open(region):
                 continue
+            closed_any = True
             try:
                 override = {"window": window, "area": area, "region": region}
                 if screen is not None:
@@ -1261,33 +1658,86 @@ def _hide_area_regions(area, window=None, region_types=()):
                 except Exception:
                     pass
             break
+    return closed_any
+
+
+def _set_blend(mode):
+    blend_set = getattr(gpu.state, "blend_set", None)
+    if blend_set is not None:
+        blend_set(mode)
 
 
 def _ui_shader():
+    shader = _shader_cache.get("uniform")
+    if shader is not None:
+        return shader
     try:
-        return gpu.shader.from_builtin("UNIFORM_COLOR")
+        shader = gpu.shader.from_builtin("UNIFORM_COLOR")
     except Exception:
-        return gpu.shader.from_builtin("2D_UNIFORM_COLOR")
+        shader = gpu.shader.from_builtin("2D_UNIFORM_COLOR")
+    _shader_cache["uniform"] = shader
+    return shader
+
+
+def _smooth_shader():
+    shader = _shader_cache.get("smooth")
+    if shader is not None:
+        return shader
+    try:
+        shader = gpu.shader.from_builtin("SMOOTH_COLOR")
+    except Exception:
+        shader = gpu.shader.from_builtin("2D_SMOOTH_COLOR")
+    _shader_cache["smooth"] = shader
+    return shader
+
+
+def _image_shader():
+    shader = _shader_cache.get("image")
+    if shader is not None:
+        return shader
+    try:
+        shader = gpu.shader.from_builtin("IMAGE_SCENE_LINEAR_TO_REC709_SRGB")
+    except Exception:
+        shader = gpu.shader.from_builtin("IMAGE")
+    _shader_cache["image"] = shader
+    return shader
+
+
+def _get_image_texture(image):
+    if image is None:
+        return None
+    try:
+        key = (image.as_pointer(), int(image.size[0]), int(image.size[1]))
+    except Exception:
+        return gpu.texture.from_image(image)
+    cached = _texture_cache.get(key)
+    if cached is not None:
+        return cached
+    texture = gpu.texture.from_image(image)
+    if len(_texture_cache) >= _TEXTURE_CACHE_LIMIT:
+        _texture_cache.clear()
+    _texture_cache[key] = texture
+    return texture
 
 
 def _draw_rect(x, y, width, height, color):
+    global _unit_quad_batch, _unit_quad_shader
     shader = _ui_shader()
-    gpu.state.blend_set("ALPHA")
+    _set_blend("ALPHA")
     shader.bind()
     shader.uniform_float("color", color)
-    batch = batch_for_shader(
-        shader,
-        "TRI_FAN",
-        {
-            "pos": (
-                (x, y),
-                (x + width, y),
-                (x + width, y + height),
-                (x, y + height),
-            )
-        },
-    )
-    batch.draw(shader)
+    if _unit_quad_batch is None or _unit_quad_shader is not shader:
+        _unit_quad_batch = batch_for_shader(
+            shader,
+            "TRIS",
+            {"pos": ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0))},
+            indices=((0, 1, 2), (0, 2, 3)),
+        )
+        _unit_quad_shader = shader
+    with gpu.matrix.push_pop():
+        gpu.matrix.translate((x, y))
+        gpu.matrix.scale((width, height))
+        _unit_quad_batch.draw(shader)
 
 
 def _draw_outline(x, y, width, height, color, thickness=2.0):
@@ -1297,16 +1747,284 @@ def _draw_outline(x, y, width, height, color, thickness=2.0):
     _draw_rect(x + width - thickness, y, thickness, height, color)
 
 
-def _draw_label(text, x, y, width, height, size, color=(0.9, 0.9, 0.9, 1.0)):
+def _rgba(color, alpha=None):
+    r, g, b = float(color[0]), float(color[1]), float(color[2])
+    a = float(color[3]) if len(color) > 3 else 1.0
+    if alpha is not None:
+        a = float(alpha)
+    return (max(0.0, min(1.0, r)), max(0.0, min(1.0, g)), max(0.0, min(1.0, b)), max(0.0, min(1.0, a)))
+
+
+def _blend_rgba(a, b, factor):
+    t = max(0.0, min(1.0, float(factor)))
+    inv = 1.0 - t
+    return (
+        a[0] * inv + b[0] * t,
+        a[1] * inv + b[1] * t,
+        a[2] * inv + b[2] * t,
+        a[3] * inv + b[3] * t,
+    )
+
+
+def _rounded_perimeter(x, y, w, h, radius, corners=(True, True, True, True), segments=6):
+    r = max(0.0, min(float(radius), w * 0.5, h * 0.5))
+    bl, br, tr, tl = corners
+    specs = (
+        (x + r, y + r, math.pi, 1.5 * math.pi, bl, (x, y)),
+        (x + w - r, y + r, 1.5 * math.pi, 2.0 * math.pi, br, (x + w, y)),
+        (x + w - r, y + h - r, 0.0, 0.5 * math.pi, tr, (x + w, y + h)),
+        (x + r, y + h - r, 0.5 * math.pi, math.pi, tl, (x, y + h)),
+    )
+    pts = []
+    for cx, cy, a0, a1, is_round, sharp in specs:
+        if not is_round or r <= 0.5:
+            pts.append(sharp)
+            continue
+        step = (a1 - a0) / segments
+        for i in range(segments + 1):
+            ang = a0 + step * i
+            pts.append((cx + math.cos(ang) * r, cy + math.sin(ang) * r))
+    return pts
+
+
+class _CanvasBatch:
+    """Single-draw-call batched 2D UI geometry builder (rounded rects, borders, icons)."""
+
+    __slots__ = ("_pos", "_col")
+
+    def __init__(self):
+        self._pos = []
+        self._col = []
+
+    def rect(self, x, y, w, h, color):
+        if w <= 0.0 or h <= 0.0:
+            return
+        p0, p1, p2, p3 = (x, y), (x + w, y), (x + w, y + h), (x, y + h)
+        self._pos.extend((p0, p1, p2, p0, p2, p3))
+        self._col.extend((color, color, color, color, color, color))
+
+    def vgrad_rect(self, x, y, w, h, bottom_color, top_color):
+        if w <= 0.0 or h <= 0.0:
+            return
+        p0, p1, p2, p3 = (x, y), (x + w, y), (x + w, y + h), (x, y + h)
+        self._pos.extend((p0, p1, p2, p0, p2, p3))
+        self._col.extend((bottom_color, bottom_color, top_color, bottom_color, top_color, top_color))
+
+    def rounded_rect(self, x, y, w, h, radius, color, corners=(True, True, True, True), segments=6):
+        if w <= 0.0 or h <= 0.0:
+            return
+        pts = _rounded_perimeter(x, y, w, h, radius, corners=corners, segments=segments)
+        n = len(pts)
+        if n < 3:
+            return
+        center = (x + w * 0.5, y + h * 0.5)
+        pos = self._pos
+        col = self._col
+        for i in range(n):
+            pos.append(center)
+            pos.append(pts[i])
+            pos.append(pts[(i + 1) % n])
+            col.append(color)
+            col.append(color)
+            col.append(color)
+
+    def rounded_border(self, x, y, w, h, radius, thickness, color, corners=(True, True, True, True), segments=6):
+        t = max(float(thickness), 0.5)
+        if w <= t * 2.0 or h <= t * 2.0:
+            self.rounded_rect(x, y, w, h, radius, color, corners=corners, segments=segments)
+            return
+        r = max(0.0, min(float(radius), w * 0.5, h * 0.5))
+        inner_r = max(r - t, 0.0)
+        outer = _rounded_perimeter(x, y, w, h, r, corners=corners, segments=segments)
+        # Keep identical vertex count between outer & inner rings for seamless quads.
+        bl, br, tr, tl = corners
+        specs = (
+            (x + t + inner_r, y + t + inner_r, math.pi, 1.5 * math.pi, bl and r > 0.5, (x + t, y + t)),
+            (x + w - t - inner_r, y + t + inner_r, 1.5 * math.pi, 2.0 * math.pi, br and r > 0.5, (x + w - t, y + t)),
+            (x + w - t - inner_r, y + h - t - inner_r, 0.0, 0.5 * math.pi, tr and r > 0.5, (x + w - t, y + h - t)),
+            (x + t + inner_r, y + h - t - inner_r, 0.5 * math.pi, math.pi, tl and r > 0.5, (x + t, y + h - t)),
+        )
+        inner = []
+        for cx, cy, a0, a1, is_round, sharp in specs:
+            if not is_round:
+                inner.append(sharp)
+                continue
+            step = (a1 - a0) / segments
+            for i in range(segments + 1):
+                ang = a0 + step * i
+                inner.append((cx + math.cos(ang) * inner_r, cy + math.sin(ang) * inner_r))
+        n = len(outer)
+        if n != len(inner) or n < 3:
+            return
+        pos = self._pos
+        col = self._col
+        for i in range(n):
+            j = (i + 1) % n
+            o0, o1, i0, i1 = outer[i], outer[j], inner[i], inner[j]
+            pos.extend((o0, o1, i1, o0, i1, i0))
+            col.extend((color, color, color, color, color, color))
+
+    def rounded_corner_mask(self, x, y, w, h, radius, bg_color, corners=(False, False, True, True), segments=6):
+        """Fill outer corner spandrels so rectangular thumbnails get clean rounded corners."""
+        r = max(0.0, min(float(radius), w * 0.5, h * 0.5))
+        if r <= 0.5:
+            return
+        bl, br, tr, tl = corners
+        specs = (
+            (bl, (x, y), x + r, y + r, math.pi, 1.5 * math.pi),
+            (br, (x + w, y), x + w - r, y + r, 1.5 * math.pi, 2.0 * math.pi),
+            (tr, (x + w, y + h), x + w - r, y + h - r, 0.0, 0.5 * math.pi),
+            (tl, (x, y + h), x + r, y + h - r, 0.5 * math.pi, math.pi),
+        )
+        pos = self._pos
+        col = self._col
+        for enabled, corner_pt, cx, cy, a0, a1 in specs:
+            if not enabled:
+                continue
+            step = (a1 - a0) / segments
+            prev = (cx + math.cos(a0) * r, cy + math.sin(a0) * r)
+            for i in range(1, segments + 1):
+                ang = a0 + step * i
+                curr = (cx + math.cos(ang) * r, cy + math.sin(ang) * r)
+                pos.extend((corner_pt, prev, curr))
+                col.extend((bg_color, bg_color, bg_color))
+                prev = curr
+
+    def line(self, x0, y0, x1, y1, thickness, color):
+        dx = x1 - x0
+        dy = y1 - y0
+        length = math.hypot(dx, dy)
+        if length <= 1e-4:
+            return
+        half = thickness * 0.5
+        nx = -dy / length * half
+        ny = dx / length * half
+        p0 = (x0 + nx, y0 + ny)
+        p1 = (x0 - nx, y0 - ny)
+        p2 = (x1 - nx, y1 - ny)
+        p3 = (x1 + nx, y1 + ny)
+        self._pos.extend((p0, p1, p2, p0, p2, p3))
+        self._col.extend((color, color, color, color, color, color))
+
+    def circle(self, cx, cy, radius, color, segments=12):
+        if radius <= 0.25:
+            return
+        center = (cx, cy)
+        step = 2.0 * math.pi / segments
+        prev = (cx + radius, cy)
+        pos = self._pos
+        col = self._col
+        for i in range(1, segments + 1):
+            ang = step * i
+            curr = (cx + math.cos(ang) * radius, cy + math.sin(ang) * radius)
+            pos.extend((center, prev, curr))
+            col.extend((color, color, color))
+            prev = curr
+
+    def flush(self):
+        if not self._pos:
+            return
+        try:
+            shader = _smooth_shader()
+        except Exception:
+            self._pos.clear()
+            self._col.clear()
+            return
+        _set_blend("ALPHA")
+        shader.bind()
+        batch = batch_for_shader(shader, "TRIS", {"pos": self._pos, "color": self._col})
+        batch.draw(shader)
+        self._pos.clear()
+        self._col.clear()
+
+
+def _picker_palette(context):
+    theme = context.preferences.themes[0]
+    widgets = theme.user_interface
+    space_back = _rgba(theme.image_editor.space.back, 1.0)
+    dark = (0.06, 0.065, 0.075, 1.0)
+    light = (1.0, 1.0, 1.0, 1.0)
+    bg = _blend_rgba(space_back, dark, 0.42)
+    header_bg = _blend_rgba(space_back, dark, 0.26)
+    trough = _blend_rgba(bg, dark, 0.48)
+    surface = _blend_rgba(_rgba(widgets.wcol_toggle.inner, 1.0), bg, 0.25)
+    surface_hover = _blend_rgba(surface, light, 0.10)
+    accent = _rgba(widgets.wcol_toggle.inner_sel, 1.0)
+    accent_hover = _blend_rgba(accent, light, 0.14)
+    accent_soft = _blend_rgba(surface, accent, 0.30)
+    text = _rgba(widgets.wcol_toggle.text, 1.0)
+    text_muted = _blend_rgba(text, bg, 0.35)
+    text_active = _rgba(widgets.wcol_toggle.text_sel, 1.0)
+    return {
+        "bg": bg,
+        "header_bg": header_bg,
+        "trough": trough,
+        "surface": surface,
+        "surface_hover": surface_hover,
+        "card_bg": _blend_rgba(bg, light, 0.055),
+        "card_bg_hover": _blend_rgba(bg, light, 0.095),
+        "card_footer": _blend_rgba(bg, light, 0.075),
+        "card_footer_hover": _blend_rgba(bg, light, 0.12),
+        "card_footer_active": _blend_rgba(accent, dark, 0.18),
+        "thumb_well": (0.085, 0.09, 0.10, 1.0),
+        "accent": accent,
+        "accent_hover": accent_hover,
+        "accent_soft": accent_soft,
+        "border": (1.0, 1.0, 1.0, 0.10),
+        "border_hover": (1.0, 1.0, 1.0, 0.28),
+        "divider": (1.0, 1.0, 1.0, 0.08),
+        "shadow_top": (0.0, 0.0, 0.0, 0.28),
+        "shadow_bottom": (0.0, 0.0, 0.0, 0.0),
+        "text": text,
+        "text_muted": text_muted,
+        "text_active": text_active,
+        "scroll_track": (1.0, 1.0, 1.0, 0.05),
+        "scroll_thumb": (1.0, 1.0, 1.0, 0.22),
+        "scroll_thumb_hover": (1.0, 1.0, 1.0, 0.40),
+    }
+
+
+def _fit_label_text(font, text, max_width):
+    if not text or max_width <= 4.0:
+        return ""
+    text_w, _ = blf.dimensions(font, text)
+    if text_w <= max_width:
+        return text
+    ell = "…"
+    ell_w, _ = blf.dimensions(font, ell)
+    if ell_w >= max_width:
+        return ""
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if blf.dimensions(font, text[:mid])[0] + ell_w <= max_width:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo].rstrip() + ell if lo > 0 else ell
+
+
+def _draw_label(text, x, y, width, height, size, color=(0.9, 0.9, 0.9, 1.0), align="CENTER", ellipsis=True):
     font = 0
     try:
         blf.size(font, size)
     except TypeError:
         blf.size(font, size, 72)
     blf.color(font, *color)
-    text_w, text_h = blf.dimensions(font, text)
-    blf.position(font, x + max((width - text_w) * 0.5, 2.0), y + max((height - text_h) * 0.5, 1.0), 0)
-    blf.draw(font, text)
+    draw_text = _fit_label_text(font, text, max(width - 4.0, 0.0)) if ellipsis else text
+    if not draw_text:
+        return
+    text_w, _ = blf.dimensions(font, draw_text)
+    _, ref_h = blf.dimensions(font, "Ag")
+    if align == "LEFT":
+        tx = x + 2.0
+    elif align == "RIGHT":
+        tx = x + max(width - text_w - 2.0, 2.0)
+    else:
+        tx = x + max((width - text_w) * 0.5, 2.0)
+    ty = y + max((height - ref_h) * 0.5 + ref_h * 0.10, 1.0)
+    blf.position(font, tx, ty, 0)
+    blf.draw(font, draw_text)
 
 
 def _picker_editor_area(window):
@@ -1335,10 +2053,17 @@ def _canvas_armature():
 
 
 def _hit_at(x, y):
-    for hit in _picker_hits:
+    # Check in reverse order so top-most controls (like header or scrollbar) win cleanly.
+    for hit in reversed(_picker_hits):
         if hit["x"] <= x <= hit["x"] + hit["w"] and hit["y"] <= y <= hit["y"] + hit["h"]:
             return hit
     return None
+
+
+def _hit_key(hit):
+    if not hit:
+        return None
+    return (hit.get("kind"), hit.get("id"))
 
 
 def _ensure_draw_handler():
@@ -1381,185 +2106,473 @@ def _draw_picker_canvas(context, region, picker):
     global _picker_hits, _picker_scroll
     _picker_hits = []
     ui = context.preferences.system.ui_scale or 1.0
-    theme = context.preferences.themes[0]
-    widgets = theme.user_interface
-    background = (*theme.image_editor.space.back, 1.0)
-    button = tuple(widgets.wcol_toggle.inner)
-    selected = tuple(widgets.wcol_toggle.inner_sel)
-    text = (*widgets.wcol_toggle.text, 1.0)
-    text_selected = (*widgets.wcol_toggle.text_sel, 1.0)
-    border = tuple(widgets.wcol_toggle.outline)
-    width = region.width
-    height = region.height
-    _draw_rect(0, 0, width, height, background)
+    pal = _picker_palette(context)
+    width = float(region.width)
+    height = float(region.height)
 
-    pad = 10.0 * ui
-    gap = 8.0 * ui
-    title_h = 24.0 * ui
-    bar_h = 28.0 * ui
-    name_h = 22.0 * ui
-    font_size = 12.0 * ui
-    y = height - pad
+    _draw_rect(0.0, 0.0, width, height, pal["bg"])
 
-    _draw_label("Easy Facial Animation", pad, y - title_h, width - pad * 2, title_h, 14.0 * ui)
-    y -= title_h + 4.0 * ui
+    pad = 12.0 * ui
+    pad_top = 12.0 * ui
+    gap = 7.0 * ui
+    font_sm = 11.0 * ui
+    font_md = 12.0 * ui
+    font_title = 12.5 * ui
+    r_sm = 5.0 * ui
+    r_md = 7.0 * ui
+    r_card = 8.0 * ui
 
-    tab_h = 24.0 * ui
-    tab_w = max((width - pad * 2 - gap) * 0.5, 80.0 * ui)
+    visible_expressions = expressions_for_mode(picker, picker.active_mode) if picker is not None else []
+    count = len(visible_expressions)
+
+    # Pre-calculate header layout to paint one clean elevated header surface behind controls.
+    title_h = 26.0 * ui
+    tab_h = 28.0 * ui
+    opt_h = 22.0 * ui
+    util_h = 26.0 * ui
+    bone_mode = picker is not None and picker.active_mode == "BONE"
+    wrap_options = bone_mode and width < (285.0 * ui)
+
+    opt_rows = 2 if wrap_options else 1
+    header_total_h = (
+        pad_top
+        + title_h + 6.0 * ui
+        + tab_h + gap
+        + (opt_h * opt_rows + (4.0 * ui if wrap_options else 0.0)) + gap
+        + util_h + pad * 0.8
+    )
+    header_bottom = max(height - header_total_h, 0.0)
+
+    batch = _CanvasBatch()
+    deferred_labels = []
+
+    batch.rect(0.0, header_bottom, width, height - header_bottom, pal["header_bg"])
+    batch.rect(0.0, header_bottom, width, max(1.0, ui * 1.0), pal["divider"])
+
+    # --- Row 1: Compact Header (Title + Count Badge + Soft Stay-in-Front Toggle) ---
+    y = height - pad_top
+    row_y = y - title_h
+    btn_h = 22.0 * ui
+    btn_y = row_y + (title_h - btn_h) * 0.5
+    cy = btn_y + btn_h * 0.5
+
+    pin_w = 58.0 * ui if width >= 240.0 * ui else 24.0 * ui
+    pin_x = width - pad - pin_w
+    pin_hover = _picker_hover_key == ("pin", None)
+    if _picker_stay_in_front:
+        pin_bg = pal["accent_hover"] if pin_hover else pal["accent_soft"]
+        pin_border = pal["accent"]
+        dot_col = pal["accent_hover"]
+        pin_text_col = pal["text_active"]
+    else:
+        pin_bg = pal["surface_hover"] if pin_hover else pal["surface"]
+        pin_border = pal["border_hover"] if pin_hover else pal["border"]
+        dot_col = pal["text_muted"]
+        pin_text_col = pal["text_muted"]
+    batch.rounded_rect(pin_x, btn_y, pin_w, btn_h, r_sm, pin_bg)
+    batch.rounded_border(pin_x, btn_y, pin_w, btn_h, r_sm, 1.0, pin_border)
+    dot_r = 3.0 * ui
+    if pin_w >= 46.0 * ui:
+        batch.circle(pin_x + 9.5 * ui, cy, dot_r, dot_col)
+        deferred_labels.append(("Front", pin_x + 15.5 * ui, btn_y, pin_w - 19.0 * ui, btn_h, font_sm, pin_text_col, "CENTER", False))
+    else:
+        batch.circle(pin_x + pin_w * 0.5, cy, dot_r, dot_col)
+    _picker_hits.append({"kind": "pin", "x": pin_x, "y": btn_y, "w": pin_w, "h": btn_h})
+
+    title_right = pin_x - 6.0 * ui
+    badge_space = 0.0
+    if count > 0 and title_right - pad > 155.0 * ui:
+        badge_text = str(count)
+        badge_w = max(22.0 * ui, (len(badge_text) * 7.5 + 12.0) * ui)
+        badge_h = 18.0 * ui
+        badge_x = title_right - badge_w
+        badge_y = row_y + (title_h - badge_h) * 0.5
+        batch.rounded_rect(badge_x, badge_y, badge_w, badge_h, badge_h * 0.5, pal["trough"])
+        deferred_labels.append((badge_text, badge_x, badge_y, badge_w, badge_h, font_sm, pal["text_muted"], "CENTER", False))
+        badge_space = badge_w + 6.0 * ui
+    title_w = max(title_right - pad - badge_space, 20.0)
+    deferred_labels.append((PICKER_WINDOW_TITLE, pad, row_y, title_w, title_h, font_title, pal["text"], "LEFT", True))
+
+    y -= title_h + 6.0 * ui
+
+    # --- Row 2: Segmented Pill Mode Switcher ---
+    seg_x = pad
+    seg_w = max(width - pad * 2.0, 80.0 * ui)
+    seg_y = y - tab_h
+    batch.rounded_rect(seg_x, seg_y, seg_w, tab_h, r_md, pal["trough"])
+    batch.rounded_border(seg_x, seg_y, seg_w, tab_h, r_md, 1.0, pal["border"])
+    inset = 2.5 * ui
+    inner_tab_w = max((seg_w - inset * 3.0) * 0.5, 36.0 * ui)
+    inner_tab_h = tab_h - inset * 2.0
+    vis_x = seg_x + inset
+    bone_x = vis_x + inner_tab_w + inset
+    tab_y = seg_y + inset
     vis_active = picker is None or picker.active_mode == "VIS"
     bone_active = picker is not None and picker.active_mode == "BONE"
-    vis_color = selected if vis_active else button
-    bone_color = selected if bone_active else button
-    vis_x = pad
-    bone_x = pad + tab_w + gap
-    _draw_rect(vis_x, y - tab_h, tab_w, tab_h, vis_color)
-    _draw_rect(bone_x, y - tab_h, tab_w, tab_h, bone_color)
-    _draw_label("VIS Mesh", vis_x, y - tab_h, tab_w, tab_h, font_size, text)
-    _draw_label("Bone Based", bone_x, y - tab_h, tab_w, tab_h, font_size, text)
-    _picker_hits.append({"kind": "tab_vis", "x": vis_x, "y": y - tab_h, "w": tab_w, "h": tab_h})
-    _picker_hits.append({"kind": "tab_bone", "x": bone_x, "y": y - tab_h, "w": tab_w, "h": tab_h})
+
+    for kind, tx, label_txt, is_act in (
+        ("tab_vis", vis_x, "VIS Mesh", vis_active),
+        ("tab_bone", bone_x, "Bone Based", bone_active),
+    ):
+        hovered = _picker_hover_key == (kind, None)
+        if is_act:
+            fill = pal["accent_hover"] if hovered else pal["accent"]
+            txt_col = pal["text_active"]
+            batch.rounded_rect(tx, tab_y, inner_tab_w, inner_tab_h, r_sm, fill)
+        elif hovered:
+            batch.rounded_rect(tx, tab_y, inner_tab_w, inner_tab_h, r_sm, pal["surface_hover"])
+            txt_col = pal["text"]
+        else:
+            txt_col = pal["text_muted"]
+        deferred_labels.append((label_txt, tx, tab_y, inner_tab_w, inner_tab_h, font_md, txt_col, "CENTER", True))
+        _picker_hits.append({"kind": kind, "x": tx, "y": tab_y, "w": inner_tab_w, "h": inner_tab_h})
     y -= tab_h + gap
 
-    check = 16.0 * ui
-    key_x = pad
-    key_y = y - bar_h + (bar_h - check) * 0.5
+    # --- Row 3: Option Toggle Chips ---
+    check = 15.0 * ui
     keyframes = bool(picker.insert_keyframes) if picker is not None else True
-    def checkbox(x, label, enabled, hit_kind, label_width):
-        _draw_rect(x, key_y, check, check, (0.12, 0.12, 0.12, 1.0))
-        _draw_outline(x, key_y, check, check, border, 1.5)
+
+    def draw_checkbox(x_pos, y_top, label_txt, enabled, hit_kind, label_w):
+        pill_h = opt_h
+        pill_y = y_top - pill_h
+        pill_w = check + 6.0 * ui + label_w + 6.0 * ui
+        hovered = _picker_hover_key == (hit_kind, None)
+        if hovered:
+            batch.rounded_rect(x_pos - 3.0 * ui, pill_y, pill_w + 3.0 * ui, pill_h, r_sm, pal["surface_hover"])
+        box_y = pill_y + (pill_h - check) * 0.5
+        box_r = 4.0 * ui
         if enabled:
-            _draw_rect(x + ui, key_y + ui, check - 2 * ui, check - 2 * ui, selected)
-            shader = _ui_shader()
-            shader.bind()
-            shader.uniform_float("color", text_selected)
-            batch_for_shader(shader, "LINE_STRIP", {"pos": [
-                (x + 3 * ui, key_y + 8 * ui),
-                (x + 7 * ui, key_y + 4 * ui),
-                (x + 13 * ui, key_y + 12 * ui),
-            ]}).draw(shader)
-        _draw_label(label, x + check + 6 * ui, y - bar_h, label_width, bar_h, font_size, text)
-        _picker_hits.append({"kind": hit_kind, "x": x, "y": y - bar_h,
-                             "w": check + 6 * ui + label_width, "h": bar_h})
+            batch.rounded_rect(x_pos, box_y, check, check, box_r, pal["accent_hover"] if hovered else pal["accent"])
+            stroke_w = max(1.8 * ui, 1.5)
+            batch.line(x_pos + 3.4 * ui, box_y + 7.5 * ui, x_pos + 6.5 * ui, box_y + 4.3 * ui, stroke_w, pal["text_active"])
+            batch.line(x_pos + 6.0 * ui, box_y + 4.4 * ui, x_pos + 11.8 * ui, box_y + 10.9 * ui, stroke_w, pal["text_active"])
+        else:
+            batch.rounded_rect(x_pos, box_y, check, check, box_r, pal["trough"])
+            batch.rounded_border(x_pos, box_y, check, check, box_r, 1.2, pal["border_hover"] if hovered else pal["border"])
+        lbl_col = pal["text"] if (enabled or hovered) else pal["text_muted"]
+        deferred_labels.append((label_txt, x_pos + check + 5.0 * ui, pill_y, label_w, pill_h, font_sm, lbl_col, "LEFT", True))
+        _picker_hits.append({"kind": hit_kind, "x": x_pos - 3.0 * ui, "y": pill_y, "w": pill_w + 3.0 * ui, "h": pill_h})
 
-    checkbox(key_x, "Keyframes", keyframes, "keyframes", 90 * ui)
-    if picker is not None and picker.active_mode == "BONE":
-        select_x = key_x + check + 110 * ui
-        checkbox(select_x, "Select Affected Bones", picker.select_affected_bones,
-                 "select_affected_bones", 160 * ui)
-    y -= bar_h + gap
+    key_label_w = 68.0 * ui
+    draw_checkbox(pad, y, "Keyframes", keyframes, "keyframes", key_label_w)
+    if bone_mode:
+        if wrap_options:
+            y -= opt_h + 4.0 * ui
+            draw_checkbox(pad, y, "Select Affected Bones", picker.select_affected_bones,
+                          "select_affected_bones", max(width - pad * 2.0 - check - 12.0 * ui, 80.0 * ui))
+        else:
+            sel_x = pad + check + key_label_w + 12.0 * ui
+            sel_w = max(width - pad - sel_x - check - 6.0 * ui, 96.0 * ui)
+            draw_checkbox(sel_x, y, "Select Affected Bones", picker.select_affected_bones,
+                          "select_affected_bones", sel_w)
+    y -= opt_h + gap
 
+    # --- Row 4: Unified Toolbar (Sort Dropdown + Columns Stepper) ---
+    util_y = y - util_h
     columns = picker.columns if picker is not None else 3
-    plus_w = 22.0 * ui
-    col_w = 28.0 * ui
-    right = width - pad
-    plus_x = right - plus_w
-    num_x = plus_x - col_w
-    minus_x = num_x - plus_w
-    _draw_rect(minus_x, y - bar_h, plus_w, bar_h, button)
-    _draw_rect(plus_x, y - bar_h, plus_w, bar_h, button)
-    _draw_label("-", minus_x, y - bar_h, plus_w, bar_h, font_size, text)
-    _draw_label(str(columns), num_x, y - bar_h, col_w, bar_h, font_size, text)
-    _draw_label("+", plus_x, y - bar_h, plus_w, bar_h, font_size, text)
-    _draw_label("Columns", minus_x - 78.0 * ui, y - bar_h, 74.0 * ui, bar_h, font_size, text)
-    _picker_hits.append({"kind": "columns_minus", "x": minus_x, "y": y - bar_h, "w": plus_w, "h": bar_h})
-    _picker_hits.append({"kind": "columns_plus", "x": plus_x, "y": y - bar_h, "w": plus_w, "h": bar_h})
+    step_btn_w = 24.0 * ui
+    step_num_w = 26.0 * ui
+    stepper_w = step_btn_w * 2.0 + step_num_w
+    stepper_x = width - pad - stepper_w
+    show_cols_label = width >= 270.0 * ui
+    cols_label_w = 32.0 * ui if show_cols_label else 0.0
+    cols_label_x = stepper_x - cols_label_w - (4.0 * ui if show_cols_label else 0.0)
 
-    y -= bar_h + gap
-    sort_x = pad + 100 * ui
-    sort_w = max(width - pad - sort_x, 1)
+    batch.rounded_rect(stepper_x, util_y, stepper_w, util_h, r_sm, pal["trough"])
+    batch.rounded_border(stepper_x, util_y, stepper_w, util_h, r_sm, 1.0, pal["border"])
+    minus_x = stepper_x
+    num_x = minus_x + step_btn_w
+    plus_x = num_x + step_num_w
+
+    minus_hover = _picker_hover_key == ("columns_minus", None) and columns > 1
+    plus_hover = _picker_hover_key == ("columns_plus", None) and columns < 6
+    if minus_hover:
+        batch.rounded_rect(minus_x + 1.0, util_y + 1.0, step_btn_w - 1.0, util_h - 2.0, r_sm - 1.0,
+                           pal["surface_hover"], (True, False, False, True))
+    if plus_hover:
+        batch.rounded_rect(plus_x, util_y + 1.0, step_btn_w - 1.0, util_h - 2.0, r_sm - 1.0,
+                           pal["surface_hover"], (False, True, True, False))
+    batch.rect(num_x, util_y + 4.0 * ui, 1.0, util_h - 8.0 * ui, pal["divider"])
+    batch.rect(plus_x, util_y + 4.0 * ui, 1.0, util_h - 8.0 * ui, pal["divider"])
+
+    mid_y = util_y + util_h * 0.5
+    sym_half = 3.8 * ui
+    minus_col = pal["text"] if columns > 1 else _blend_rgba(pal["text_muted"], pal["trough"], 0.45)
+    plus_col = pal["text"] if columns < 6 else _blend_rgba(pal["text_muted"], pal["trough"], 0.45)
+    mcx = minus_x + step_btn_w * 0.5
+    pcx = plus_x + step_btn_w * 0.5
+    batch.line(mcx - sym_half, mid_y, mcx + sym_half, mid_y, max(1.4 * ui, 1.2), minus_col)
+    batch.line(pcx - sym_half, mid_y, pcx + sym_half, mid_y, max(1.4 * ui, 1.2), plus_col)
+    batch.line(pcx, mid_y - sym_half, pcx, mid_y + sym_half, max(1.4 * ui, 1.2), plus_col)
+
+    if show_cols_label:
+        deferred_labels.append(("Cols", cols_label_x, util_y, cols_label_w, util_h, font_sm, pal["text_muted"], "RIGHT", False))
+    deferred_labels.append((str(columns), num_x, util_y, step_num_w, util_h, font_sm, pal["text"], "CENTER", False))
+    _picker_hits.append({"kind": "columns_minus", "x": minus_x, "y": util_y, "w": step_btn_w, "h": util_h})
+    _picker_hits.append({"kind": "columns_plus", "x": plus_x, "y": util_y, "w": step_btn_w, "h": util_h})
+
+    sort_right = (cols_label_x if show_cols_label else stepper_x) - 8.0 * ui
+    sort_w = max(sort_right - pad, 1.0)
+    sort_hover = _picker_hover_key == ("organize_by", None)
     sort_labels = {"MOVE": "Move", "ALPHABETICAL": "Alphabetical", "SIDE": "Side"}
-    _draw_label("Organize by:", pad, y - bar_h, 96 * ui, bar_h, font_size, text)
-    _draw_rect(sort_x, y - bar_h, sort_w, bar_h, button)
-    _draw_label(sort_labels[picker.organize_by] if picker else "Move", sort_x,
-                y - bar_h, sort_w - 20 * ui, bar_h, font_size, text)
-    _draw_label("v", sort_x + sort_w - 20 * ui, y - bar_h, 20 * ui, bar_h, font_size, text)
-    _picker_hits.append({"kind": "organize_by", "x": sort_x, "y": y - bar_h,
-                         "w": sort_w, "h": bar_h})
-    y -= bar_h + gap
-    clip_top = y
+    sort_value = sort_labels.get(picker.organize_by, "Move") if picker is not None else "Move"
+    sort_text = f"Sort: {sort_value}" if sort_w >= 115.0 * ui else sort_value
+    batch.rounded_rect(pad, util_y, sort_w, util_h, r_sm, pal["surface_hover"] if sort_hover else pal["surface"])
+    batch.rounded_border(pad, util_y, sort_w, util_h, r_sm, 1.0, pal["border_hover"] if sort_hover else pal["border"])
+    chev_x = pad + sort_w - 13.0 * ui
+    chev_w = 3.5 * ui
+    chev_h = 2.2 * ui
+    chev_col = pal["text"] if (sort_hover or _sort_menu_open) else pal["text_muted"]
+    if _sort_menu_open:
+        batch.line(chev_x - chev_w, mid_y - chev_h, chev_x, mid_y + chev_h, max(1.3 * ui, 1.1), chev_col)
+        batch.line(chev_x, mid_y + chev_h, chev_x + chev_w, mid_y - chev_h, max(1.3 * ui, 1.1), chev_col)
+    else:
+        batch.line(chev_x - chev_w, mid_y + chev_h, chev_x, mid_y - chev_h, max(1.3 * ui, 1.1), chev_col)
+        batch.line(chev_x, mid_y - chev_h, chev_x + chev_w, mid_y + chev_h, max(1.3 * ui, 1.1), chev_col)
+    deferred_labels.append((sort_text, pad + 7.0 * ui, util_y, max(sort_w - 24.0 * ui, 12.0), util_h, font_sm, pal["text"], "LEFT", True))
+    _picker_hits.append({"kind": "organize_by", "x": pad, "y": util_y, "w": sort_w, "h": util_h})
+
+    batch.flush()
+    for lbl in deferred_labels:
+        _draw_label(*lbl)
+
+    def draw_sort_menu():
+        if not _sort_menu_open or picker is None:
+            return
+        menu_items = (
+            ("MOVE", "Move"),
+            ("ALPHABETICAL", "Alphabetical"),
+            ("SIDE", "Side"),
+        )
+        menu_pad = 4.0 * ui
+        item_h = 24.0 * ui
+        menu_w = min(max(sort_w, 132.0 * ui), max(width - pad * 2.0, 80.0 * ui))
+        menu_h = len(menu_items) * item_h + menu_pad * 2.0
+        menu_x = pad
+        menu_top = util_y - 3.0 * ui
+        menu_y = max(menu_top - menu_h, pad)
+        menu_batch = _CanvasBatch()
+        menu_labels = []
+        menu_batch.rounded_rect(menu_x + 2.0 * ui, menu_y - 3.0 * ui, menu_w, menu_h, r_md, (0.0, 0.0, 0.0, 0.35))
+        menu_batch.rounded_rect(menu_x, menu_y, menu_w, menu_h, r_md, pal["header_bg"])
+        menu_batch.rounded_border(menu_x, menu_y, menu_w, menu_h, r_md, 1.0, pal["border_hover"])
+        for idx, (val, lbl_text) in enumerate(menu_items):
+            iy = menu_y + menu_h - menu_pad - (idx + 1) * item_h
+            ix = menu_x + menu_pad
+            iw = menu_w - menu_pad * 2.0
+            is_sel = picker.organize_by == val
+            is_hov = _picker_hover_key == ("organize_option", val)
+            if is_sel:
+                menu_batch.rounded_rect(ix, iy, iw, item_h, r_sm, pal["accent_hover"] if is_hov else pal["accent_soft"])
+                menu_batch.circle(ix + 10.0 * ui, iy + item_h * 0.5, 2.8 * ui, pal["accent_hover"])
+                t_col = pal["text_active"]
+            elif is_hov:
+                menu_batch.rounded_rect(ix, iy, iw, item_h, r_sm, pal["surface_hover"])
+                t_col = pal["text"]
+            else:
+                t_col = pal["text_muted"]
+            menu_labels.append((lbl_text, ix + 18.0 * ui, iy, max(iw - 22.0 * ui, 20.0), item_h, font_sm, t_col, "LEFT", True))
+            _picker_hits.append({"kind": "organize_option", "id": val, "x": ix, "y": iy, "w": iw, "h": item_h})
+        menu_batch.flush()
+        for lbl in menu_labels:
+            _draw_label(*lbl)
+
+    clip_top = header_bottom
     clip_bottom = pad
     if picker is None:
-        _draw_label("Select an imported armature", pad, height * 0.5, width - pad * 2, 24.0 * ui, font_size, text)
+        _draw_label("Select an imported armature", pad, clip_bottom + (clip_top - clip_bottom) * 0.5,
+                    width - pad * 2.0, 24.0 * ui, font_md, pal["text_muted"], "CENTER", True)
+        _set_blend("NONE")
         return
-    visible_expressions = expressions_for_mode(picker, picker.active_mode)
     if not visible_expressions:
         empty_text = (
-            "No VIS expressions yet. Use Setup in the Ultimate tab first."
+            "No VIS expressions yet — use Setup in the Ultimate tab."
             if picker.active_mode == "VIS"
-            else "No bone expressions yet. Use Setup in the Ultimate tab first."
+            else "No bone expressions yet — use Setup in the Ultimate tab."
         )
-        _draw_label(empty_text, pad, height * 0.5, width - pad * 2, 24.0 * ui, font_size, text)
+        _draw_label(empty_text, pad, clip_bottom + (clip_top - clip_bottom) * 0.5,
+                    width - pad * 2.0, 24.0 * ui, font_sm, pal["text_muted"], "CENTER", True)
+        draw_sort_menu()
+        _set_blend("NONE")
         return
 
     cols = max(int(picker.columns), 1)
-    inner_w = max(width - pad * 2, 1.0)
-    cell_w = (inner_w - gap * (cols - 1)) / cols
+    name_h = 24.0 * ui
+    grid_pad_top = 8.0 * ui
+    visible_h = max(clip_top - clip_bottom - grid_pad_top, 1.0)
+    full_inner_w = max(width - pad * 2.0, 1.0)
+
+    def _grid_metrics(avail_w):
+        cw = max((avail_w - gap * (cols - 1)) / cols, 24.0 * ui)
+        ch = cw + name_h
+        rows = math.ceil(count / cols)
+        total_h = rows * ch + max(rows - 1, 0) * gap
+        return cw, ch, total_h
+
+    cell_w, cell_h, content_h = _grid_metrics(full_inner_w)
+    needs_scroll = content_h > visible_h + 1.0
+    scroll_gutter = 12.0 * ui if needs_scroll else 0.0
+    inner_w = max(full_inner_w - scroll_gutter, 1.0)
+    if needs_scroll:
+        cell_w, cell_h, content_h = _grid_metrics(inner_w)
+
     img_h = cell_w
-    cell_h = img_h + name_h
-    count = len(visible_expressions)
-    rows = math.ceil(count / cols)
-    content_h = rows * cell_h + max(rows - 1, 0) * gap
-    visible_h = max(clip_top - clip_bottom, 1.0)
     max_scroll = max(content_h - visible_h, 0.0)
     _picker_scroll = min(max(_picker_scroll, 0.0), max_scroll)
-    content_top = clip_top + _picker_scroll
+    content_top = clip_top - grid_pad_top + _picker_scroll
 
-    _draw_outline(pad - 1, clip_bottom - 1, inner_w + 2,
-                  max(clip_top - clip_bottom, 0) + 2, border, 1)
+    visible_cards = []
+    for index, expr in enumerate(visible_expressions):
+        row, col = divmod(index, cols)
+        cell_x = pad + col * (cell_w + gap)
+        cell_top = content_top - row * (cell_h + gap)
+        cell_y = cell_top - cell_h
+        if cell_top < clip_bottom or cell_y > clip_top:
+            continue
+        visible_cards.append((expr, cell_x, cell_y, cell_top))
+
     previous_scissor = gpu.state.scissor_get()
+    scissor_h = max(int(clip_top) - int(clip_bottom), 0)
     gpu.state.scissor_test_set(True)
-    gpu.state.scissor_set(int(pad), int(clip_bottom), int(inner_w),
-                          max(int(clip_top) - int(clip_bottom), 0))
+    gpu.state.scissor_set(int(pad), int(clip_bottom), int(full_inner_w), scissor_h)
     try:
-        for index, expr in enumerate(visible_expressions):
-            row, col = divmod(index, cols)
-            cell_x = pad + col * (cell_w + gap)
-            cell_top = content_top - row * (cell_h + gap)
-            cell_y = cell_top - cell_h
-            if cell_top < clip_bottom or cell_y > clip_top:
-                continue
-            is_active = expr.expression_id == picker.active_expression_id
+        # Pass 1: Card base surfaces & thumbnail studio wells (1 batched draw call).
+        base_batch = _CanvasBatch()
+        for expr, cell_x, cell_y, _cell_top in visible_cards:
             is_hover = _picker_hover == expr.expression_id
-            name_y = cell_y
-            img_y = name_y + name_h
-            if is_active:
-                _draw_outline(cell_x - 2.0, img_y - 2.0, cell_w + 4.0, img_h + 4.0, selected, 2.5)
-            elif is_hover:
-                _draw_outline(cell_x - 1.0, img_y - 1.0, cell_w + 2.0, img_h + 2.0, (0.55, 0.55, 0.55, 1.0), 1.5)
+            base_batch.rounded_rect(cell_x, cell_y, cell_w, cell_h, r_card,
+                                    pal["card_bg_hover"] if is_hover else pal["card_bg"])
+            base_batch.rounded_rect(cell_x, cell_y + name_h, cell_w, img_h, r_card,
+                                    pal["thumb_well"], (False, False, True, True))
+        base_batch.flush()
+
+        # Pass 2: Expression thumbnails (cached GPUTexture + cached unit-quad batch).
+        for expr, cell_x, cell_y, _cell_top in visible_cards:
             image = expr.image
-            if image is not None:
+            if image is None:
+                continue
+            img_y = cell_y + name_h
+            try:
+                texture = _get_image_texture(image)
+                if texture is not None:
+                    _draw_texture_2d_compat(texture, (cell_x, img_y), cell_w, img_h)
+            except Exception:
+                _clear_texture_cache()
                 try:
                     texture = gpu.texture.from_image(image)
                     _draw_texture_2d_compat(texture, (cell_x, img_y), cell_w, img_h)
                 except Exception:
-                    _draw_rect(cell_x, img_y, cell_w, img_h, (0.1, 0.1, 0.1, 1.0))
+                    pass
+
+        # Pass 3: Rounded top-corner masks, footer strips, borders, active rings, and scroll fade (1 draw call).
+        chrome_batch = _CanvasBatch()
+        card_labels = []
+        for expr, cell_x, cell_y, cell_top in visible_cards:
+            is_active = expr.expression_id == picker.active_expression_id
+            is_hover = _picker_hover == expr.expression_id
+            name_y = cell_y
+            img_y = name_y + name_h
+
+            # Smooth rounded top corners over rectangular thumbnail texture.
+            chrome_batch.rounded_corner_mask(cell_x, img_y, cell_w, img_h, r_card, pal["bg"], (False, False, True, True))
+
+            if is_active:
+                footer_col = pal["card_footer_active"]
+                label_col = pal["text_active"]
+            elif is_hover:
+                footer_col = pal["card_footer_hover"]
+                label_col = pal["text"]
             else:
-                _draw_rect(cell_x, img_y, cell_w, img_h, (0.1, 0.1, 0.1, 1.0))
-            button_color = selected if is_active else button
-            _draw_rect(cell_x, name_y, cell_w, name_h, button_color)
-            _draw_label(expr.name, cell_x, name_y, cell_w, name_h, font_size, text)
-            _picker_hits.append(
-                {
-                    "kind": "expression",
-                    "id": expr.expression_id,
-                    "x": cell_x,
-                    "y": max(cell_y, clip_bottom),
-                    "w": cell_w,
-                    "h": min(cell_top, clip_top) - max(cell_y, clip_bottom),
-                }
+                footer_col = pal["card_footer"]
+                label_col = pal["text"]
+
+            chrome_batch.rounded_rect(cell_x, name_y, cell_w, name_h, r_card, footer_col, (True, True, False, False))
+            chrome_batch.rect(cell_x, img_y, cell_w, 1.0, pal["divider"])
+
+            if is_active:
+                chrome_batch.rounded_border(cell_x, cell_y, cell_w, cell_h, r_card, max(2.0 * ui, 1.8), pal["accent"])
+            elif is_hover:
+                chrome_batch.rounded_border(cell_x, cell_y, cell_w, cell_h, r_card, max(1.2 * ui, 1.0), pal["border_hover"])
+            else:
+                chrome_batch.rounded_border(cell_x, cell_y, cell_w, cell_h, r_card, 1.0, pal["border"])
+
+            card_labels.append((expr.name, cell_x + 4.0 * ui, name_y, max(cell_w - 8.0 * ui, 8.0), name_h,
+                                font_sm, label_col, "CENTER", True))
+            hit_y0 = max(cell_y, clip_bottom)
+            hit_y1 = min(cell_top, clip_top)
+            if hit_y1 > hit_y0:
+                _picker_hits.append(
+                    {
+                        "kind": "expression",
+                        "id": expr.expression_id,
+                        "x": cell_x,
+                        "y": hit_y0,
+                        "w": cell_w,
+                        "h": hit_y1 - hit_y0,
+                    }
+                )
+
+        # Subtle top scroll shadow under sticky header when scrolled.
+        if _picker_scroll > 1.0:
+            fade_h = min(10.0 * ui, scissor_h)
+            chrome_batch.vgrad_rect(pad, clip_top - fade_h, full_inner_w, fade_h,
+                                    pal["shadow_bottom"], pal["shadow_top"])
+
+        # Sleek rounded scrollbar when content overflows.
+        if needs_scroll and max_scroll > 0.0:
+            sb_w = 5.0 * ui
+            sb_x = pad + full_inner_w - sb_w - 1.0 * ui
+            track_y = clip_bottom + 2.0 * ui
+            track_h = max(clip_top - grid_pad_top - track_y, 20.0 * ui)
+            thumb_ratio = min(max(visible_h / max(content_h, 1.0), 0.12), 1.0)
+            thumb_h = max(track_h * thumb_ratio, 26.0 * ui)
+            travel = max(track_h - thumb_h, 1.0)
+            scroll_frac = _picker_scroll / max_scroll
+            thumb_y = track_y + travel * (1.0 - scroll_frac)
+            sb_active = _scrollbar_drag is not None or _picker_hover_key == ("scrollbar", None)
+            chrome_batch.rounded_rect(sb_x, track_y, sb_w, track_h, sb_w * 0.5, pal["scroll_track"])
+            chrome_batch.rounded_rect(
+                sb_x, thumb_y, sb_w, thumb_h, sb_w * 0.5,
+                pal["scroll_thumb_hover"] if sb_active else pal["scroll_thumb"],
             )
+            _picker_hits.append({
+                "kind": "scrollbar",
+                "x": sb_x - 4.0 * ui,
+                "y": track_y,
+                "w": sb_w + 8.0 * ui,
+                "h": track_h,
+                "track_y": track_y,
+                "track_h": track_h,
+                "thumb_y": thumb_y,
+                "thumb_h": thumb_h,
+                "max_scroll": max_scroll,
+            })
+
+        chrome_batch.flush()
+        for lbl in card_labels:
+            _draw_label(*lbl)
     finally:
         gpu.state.scissor_set(*previous_scissor)
         gpu.state.scissor_test_set(False)
 
+    draw_sort_menu()
+    _set_blend("NONE")
+
 
 def _apply_picker_hit(context, hit):
-    global _picker_scroll
+    global _picker_scroll, _picker_stay_in_front, _sort_menu_open
+    kind = hit.get("kind")
+    if kind != "organize_by" and kind != "organize_option":
+        _sort_menu_open = False
+    if kind == "pin":
+        _picker_stay_in_front = not _picker_stay_in_front
+        _apply_picker_stay_in_front(_picker_hwnd, _picker_owner_hwnd, _picker_stay_in_front)
+        return True
+
     arma = _canvas_armature()
     picker = get_picker(arma)
     if picker is None:
         return False
-    kind = hit.get("kind")
     if kind == "keyframes":
         picker.insert_keyframes = not picker.insert_keyframes
         return True
@@ -1567,7 +2580,14 @@ def _apply_picker_hit(context, hit):
         picker.select_affected_bones = not picker.select_affected_bones
         return True
     if kind == "organize_by":
-        bpy.ops.sub.face_picker_organize("INVOKE_DEFAULT")
+        _sort_menu_open = not _sort_menu_open
+        return True
+    if kind == "organize_option":
+        val = hit.get("id")
+        if val in {"MOVE", "ALPHABETICAL", "SIDE"}:
+            picker.organize_by = val
+            _picker_scroll = 0.0
+        _sort_menu_open = False
         return True
     if kind == "columns_minus":
         picker.columns = max(picker.columns - 1, 1)
@@ -1621,17 +2641,26 @@ def _start_picker_canvas(context, window, force=False):
 
 
 def _configure_picker_area(area, window=None):
+    changed = False
     if area.type != "IMAGE_EDITOR":
         area.type = "IMAGE_EDITOR"
+        changed = True
     space = area.spaces.active
-    space.image = None
+    if space.image is not None:
+        space.image = None
+        changed = True
     for name in ("show_region_header", "show_region_tool_header", "show_region_ui",
                  "show_region_toolbar", "show_region_hud", "show_region_footer"):
-        if hasattr(space, name):
+        if hasattr(space, name) and getattr(space, name):
             setattr(space, name, False)
-    _hide_area_regions(area, window,
-                       ("HEADER", "TOOL_HEADER", "TOOLS", "UI", "HUD", "FOOTER", "NAVIGATION_BAR"))
+            changed = True
+    if _hide_area_regions(area, window,
+                          ("HEADER", "TOOL_HEADER", "TOOLS", "UI", "HUD", "FOOTER", "NAVIGATION_BAR")):
+        changed = True
+    if _hwnd_is_valid(_picker_hwnd):
+        _apply_picker_window_title(_picker_hwnd)
     area.tag_redraw()
+    return changed
 
 
 _configure_retries_left = 0
@@ -1639,7 +2668,7 @@ _configure_retries_left = 0
 
 def _schedule_picker_configure():
     global _configure_retries_left
-    _configure_retries_left = 5
+    _configure_retries_left = 4
     try:
         if bpy.app.timers.is_registered(_deferred_configure_picker_window):
             return
@@ -1656,15 +2685,20 @@ def _deferred_configure_picker_window():
         if window is None:
             _configure_retries_left = 0
             return None
+        changed = False
         for area in window.screen.areas:
             if area.type not in {"TOPBAR", "STATUSBAR"}:
-                _configure_picker_area(area, window)
+                if _configure_picker_area(area, window):
+                    changed = True
         _start_picker_canvas(context, window)
+        if not changed and _configure_retries_left <= 3:
+            _configure_retries_left = 0
+            return None
     except Exception:
         pass
     _configure_retries_left -= 1
     if _configure_retries_left > 0:
-        return 0.08
+        return 0.06
     return None
 
 
@@ -1687,10 +2721,14 @@ def open_face_picker_window(context):
             if candidate.type not in {"TOPBAR", "STATUSBAR"}:
                 _configure_picker_area(candidate, existing)
                 break
+        _focus_existing_picker_win32(context)
         _start_picker_canvas(context, existing, force=True)
         return existing, False
 
     wm = context.window_manager
+    api = _win32_user32()
+    invoking_hwnd = int(api[2].GetForegroundWindow() or 0) if api is not None else 0
+    before_hwnds = set(_win32_process_hwnds()) if api is not None else set()
     before = {window.as_pointer() for window in wm.windows}
     # Blender creates and tracks a child of the invoking window. Its native
     # backend handles ownership and close/minimize behavior for that window.
@@ -1702,6 +2740,8 @@ def open_face_picker_window(context):
     if new_window is None:
         return None, False
     new_window.screen[FACE_PICKER_SCREEN_KEY] = True
+
+    _configure_new_picker_win32(context, before_hwnds, invoking_hwnd)
 
     for candidate in new_window.screen.areas:
         if candidate.type not in {"TOPBAR", "STATUSBAR"}:
@@ -1914,7 +2954,8 @@ class SUB_OP_face_picker_canvas(Operator):
     bl_options = {"INTERNAL"}
 
     def _stop(self, context):
-        global _canvas_modal_running
+        global _canvas_modal_running, _picker_hover, _picker_hover_key, _scrollbar_drag
+        global _picker_hwnd, _sort_menu_open
         timer = getattr(self, "_timer", None)
         if timer is not None:
             try:
@@ -1924,6 +2965,12 @@ class SUB_OP_face_picker_canvas(Operator):
             self._timer = None
         if getattr(self, "_generation", None) == _canvas_generation:
             _canvas_modal_running = False
+            _picker_hover = None
+            _picker_hover_key = None
+            _scrollbar_drag = None
+            _sort_menu_open = False
+            if find_face_picker_window(context) is None:
+                _picker_hwnd = 0
         return {"CANCELLED"}
 
     def invoke(self, context, _event):
@@ -1933,7 +2980,7 @@ class SUB_OP_face_picker_canvas(Operator):
         self._window_ptr = window.as_pointer() if window is not None else 0
         host = context.window_manager.windows[0] if context.window_manager.windows else context.window
         try:
-            self._timer = context.window_manager.event_timer_add(0.2, window=host)
+            self._timer = context.window_manager.event_timer_add(0.5, window=host)
         except Exception:
             self._timer = None
         _canvas_modal_running = True
@@ -1941,16 +2988,34 @@ class SUB_OP_face_picker_canvas(Operator):
         return {"RUNNING_MODAL"}
 
     def modal(self, context, event):
-        global _picker_hover, _picker_scroll
+        global _picker_hover, _picker_hover_key, _picker_scroll, _scrollbar_drag, _sort_menu_open
         if getattr(self, "_generation", None) != _canvas_generation:
             return self._stop(context)
         window = find_face_picker_window(context)
         if window is None:
             return self._stop(context)
         if event.type == "TIMER":
+            _remember_picker_window_rect()
+            if _hwnd_is_valid(_picker_hwnd):
+                _apply_picker_window_title(_picker_hwnd)
             return {"PASS_THROUGH"}
         current = getattr(context, "window", None)
         if current is None or current.as_pointer() != window.as_pointer():
+            needs_redraw = False
+            if _scrollbar_drag is not None and event.type == "LEFTMOUSE" and event.value == "RELEASE":
+                _scrollbar_drag = None
+                needs_redraw = True
+            if _sort_menu_open and event.type == "LEFTMOUSE" and event.value == "PRESS":
+                _sort_menu_open = False
+                needs_redraw = True
+            if _picker_hover_key is not None or _picker_hover is not None:
+                _picker_hover = None
+                _picker_hover_key = None
+                needs_redraw = True
+            if needs_redraw:
+                area = _picker_editor_area(window)
+                if area is not None:
+                    area.tag_redraw()
             return {"PASS_THROUGH"}
         area = _picker_editor_area(window)
         region = _picker_window_region(area)
@@ -1959,20 +3024,59 @@ class SUB_OP_face_picker_canvas(Operator):
         mouse_x = event.mouse_x - region.x
         mouse_y = event.mouse_y - region.y
         inside = 0 <= mouse_x < region.width and 0 <= mouse_y < region.height
-        if event.type == "MOUSEMOVE" and inside:
-            hit = _hit_at(mouse_x, mouse_y)
-            hover = hit.get("id") if hit and hit.get("kind") == "expression" else None
-            if hover != _picker_hover:
-                _picker_hover = hover
+
+        if _scrollbar_drag is not None:
+            if event.type == "LEFTMOUSE" and event.value == "RELEASE":
+                _scrollbar_drag = None
+                area.tag_redraw()
+                return {"RUNNING_MODAL"}
+            if event.type == "MOUSEMOVE":
+                start_y, start_scroll, travel, max_scroll = _scrollbar_drag
+                delta = start_y - mouse_y
+                _picker_scroll = min(max(start_scroll + (delta / max(travel, 1.0)) * max_scroll, 0.0), max_scroll)
+                area.tag_redraw()
+                return {"RUNNING_MODAL"}
+            return {"RUNNING_MODAL"}
+
+        if event.type == "ESC" and event.value == "PRESS" and _sort_menu_open:
+            _sort_menu_open = False
+            area.tag_redraw()
+            return {"RUNNING_MODAL"}
+
+        if event.type == "MOUSEMOVE":
+            hit = _hit_at(mouse_x, mouse_y) if inside else None
+            hover_key = _hit_key(hit)
+            hover_expr = hit.get("id") if hit and hit.get("kind") == "expression" else None
+            if hover_key != _picker_hover_key or hover_expr != _picker_hover:
+                _picker_hover_key = hover_key
+                _picker_hover = hover_expr
                 area.tag_redraw()
             return {"PASS_THROUGH"}
         if event.type == "LEFTMOUSE" and event.value == "PRESS" and inside:
             hit = _hit_at(mouse_x, mouse_y)
+            if hit and hit.get("kind") == "scrollbar":
+                _sort_menu_open = False
+                track_y = hit["track_y"]
+                track_h = hit["track_h"]
+                thumb_y = hit["thumb_y"]
+                thumb_h = hit["thumb_h"]
+                max_scroll = hit["max_scroll"]
+                travel = max(track_h - thumb_h, 1.0)
+                if not (thumb_y <= mouse_y <= thumb_y + thumb_h):
+                    frac = 1.0 - ((mouse_y - track_y - thumb_h * 0.5) / travel)
+                    _picker_scroll = min(max(frac * max_scroll, 0.0), max_scroll)
+                _scrollbar_drag = (mouse_y, _picker_scroll, travel, max_scroll)
+                area.tag_redraw()
+                return {"RUNNING_MODAL"}
             if hit and _apply_picker_hit(context, hit):
                 area.tag_redraw()
                 return {"RUNNING_MODAL"}
+            if _sort_menu_open:
+                _sort_menu_open = False
+                area.tag_redraw()
+                return {"RUNNING_MODAL"}
         if event.type in {"WHEELUPMOUSE", "WHEELDOWNMOUSE"} and inside:
-            step = 48.0 * context.preferences.system.ui_scale
+            step = 56.0 * (context.preferences.system.ui_scale or 1.0)
             if event.type == "WHEELUPMOUSE":
                 _picker_scroll = max(_picker_scroll - step, 0.0)
             else:
@@ -2988,11 +4092,34 @@ class SUB_PT_face_picker_anim_data(Panel):
 
 
 def _draw_texture_2d_compat(texture, position, width, height):
-    """draw_texture_2d that keeps correct gamma on Blender 5.0+.
+    """Fast cached-batch draw_texture_2d that keeps correct gamma on Blender 5.0+.
 
     5.0 requires textures from gpu.texture.from_image() drawn inside a Python
     draw handler to declare the target colour space, or they render washed out.
+    Reusing one unit-quad GPUBatch avoids allocating a new GPU buffer per thumbnail
+    on every resize / scroll redraw.
     """
+    global _unit_uv_quad_batch, _unit_uv_quad_shader
+    try:
+        shader = _image_shader()
+        if _unit_uv_quad_batch is None or _unit_uv_quad_shader is not shader:
+            coords = ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0))
+            _unit_uv_quad_batch = batch_for_shader(
+                shader,
+                "TRIS",
+                {"pos": coords, "texCoord": coords},
+                indices=((0, 1, 2), (2, 3, 0)),
+            )
+            _unit_uv_quad_shader = shader
+        with gpu.matrix.push_pop():
+            gpu.matrix.translate(position)
+            gpu.matrix.scale((width, height))
+            shader.bind()
+            shader.uniform_sampler("image", texture)
+            _unit_uv_quad_batch.draw(shader)
+        return
+    except Exception:
+        pass
     from gpu_extras.presets import draw_texture_2d
     try:
         draw_texture_2d(texture, position, width, height,
