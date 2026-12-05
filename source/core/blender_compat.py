@@ -137,11 +137,12 @@ def assign_action(animation_data, action):
     if animation_data is None:
         return
     preferred = getattr(animation_data, 'action_slot', None) if animation_data.action == action else None
-    animation_data.action = action
+    if animation_data.action != action:
+        animation_data.action = action
     if action is None:
         return
     slot = playable_action_slot(action, animation_data.id_data, preferred=preferred)
-    if slot is not None:
+    if slot is not None and getattr(animation_data, 'action_slot', None) != slot:
         try:
             animation_data.action_slot = slot
         except (AttributeError, TypeError, RuntimeError):

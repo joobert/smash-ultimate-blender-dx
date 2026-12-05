@@ -664,18 +664,27 @@ def bone_names_from_action(action):
     return names
 
 
-def action_matches_armature(action, armature):
+def action_matches_armature(action, armature, *, armature_bones=None):
     """True when the action animates at least one bone on the armature."""
     if action is None or armature is None:
         return False
-    fcurves = get_all_action_fcurves(action)
-    if not fcurves:
+    if armature_bones is None:
+        armature_bones = {bone.name for bone in armature.data.bones}
+    non_pose_fcurves = []
+    has_any = False
+    for fc in _iter_action_fcurves_lazy(action):
+        has_any = True
+        dp = fc.data_path
+        if dp.startswith('pose.bones['):
+            match = _POSE_BONE_NAME.match(dp)
+            if match and match.group(1) in armature_bones:
+                return True
+        else:
+            non_pose_fcurves.append(fc)
+    if not has_any:
         return False
-    armature_bones = {bone.name for bone in armature.data.bones}
-    if bone_names_from_action(action) & armature_bones:
-        return True
     path_resolve = armature.path_resolve
-    for fc in fcurves:
+    for fc in non_pose_fcurves:
         try:
             _fcurve_resolves(path_resolve, fc)
             return True
