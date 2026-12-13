@@ -123,6 +123,11 @@ for scale in (1.0, 2.0):
         tabs = [c for c in log if c[0] == 'prop' and c[1][1] == 'ui_hub_tab']
         assert len(tabs) == 1 and tabs[0][2].get('expand'), log
         assert tabs[0][2].get('icon_only') == compact, (scale, width)
+        grids = [c for c in log if c[0] == 'grid_flow']
+        if compact:
+            assert len(grids) == 1 and grids[0][2].get('columns') == 5 and grids[0][2].get('even_columns'), log
+        else:
+            assert not grids, log
         assert not any(c[0] == 'label' for c in log), log
 assert not hub.hub_tabs_compact(SimpleNamespace(region=None))
 ssp.ui_hub_tab = 'MODEL'

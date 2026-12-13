@@ -122,5 +122,6 @@ def draw_panel_help(layout, panel):
     if not help_buttons_enabled():
         return
     row = layout.row(align=True)
+    row.alignment = 'RIGHT'
     row.scale_x = 1.0
     row.operator('wm.url_open', text='?', emboss=False).url = DOCS_ROOT + panel_doc_path(panel)

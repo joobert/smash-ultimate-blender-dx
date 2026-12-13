@@ -184,10 +184,22 @@ class SUB_PT_studio_hub(Panel):
         layout.use_property_decorate = False
         ssp = context.scene.sub_scene_properties
 
+        compact = hub_tabs_compact(context)
         row = layout.row(align=True)
         row.scale_y = 1.2
-        row.prop(ssp, "ui_hub_tab", expand=True,
-                 icon_only=hub_tabs_compact(context))
+        if compact:
+            # Icon-only enum buttons are fixed-width in a plain row and bunch up on the left;
+            # an even-column grid distributes them evenly across the bar with centered icons.
+            tab_count = len(ssp.bl_rna.properties["ui_hub_tab"].enum_items)
+            tabs = row.grid_flow(
+                row_major=True,
+                columns=tab_count,
+                even_columns=True,
+                align=True,
+            )
+            tabs.prop(ssp, "ui_hub_tab", expand=True, icon_only=True)
+        else:
+            row.prop(ssp, "ui_hub_tab", expand=True, icon_only=False)
         # The header is hidden, so the help button sits at the end of the tabs.
         from ..core.ui_help import draw_panel_help
         help_row = row.row(align=True)
