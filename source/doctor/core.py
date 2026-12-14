@@ -252,6 +252,12 @@ def run_checks(context, scopes=(SCOPE_MODEL, SCOPE_ANIM), only_check_ids=None, a
     A check that raises is reported as its own WARNING rather than aborting the
     run, so one broken check can never hide the other fourteen.
     """
+    from ..core.progress import finish_steps
+    return finish_steps(run_check_steps(context, scopes, only_check_ids, actions, skip_check_ids))
+
+
+def run_check_steps(context, scopes, only_check_ids=None, actions=None, skip_check_ids=()):
+    """Allow long animation checks to pause between actions."""
     scene = DoctorScene(context, scopes, actions)
     results = []
 
@@ -264,8 +270,12 @@ def run_checks(context, scopes=(SCOPE_MODEL, SCOPE_ANIM), only_check_ids=None, a
             continue
         try:
             produced = spec.function(scene)
-            if produced:
-                results.extend(produced)
+            for item in produced or ():
+                if isinstance(item, DoctorResult):
+                    results.append(item)
+                else:
+                    # Animation checks also yield the name of each action before scanning it.
+                    yield item
         except Exception as error:
             print(f'[Smash Export Doctor] Check "{spec.check_id}" failed:')
             print(traceback.format_exc())

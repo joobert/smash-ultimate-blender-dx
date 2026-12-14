@@ -16,6 +16,7 @@ import bpy
 from bpy.props import CollectionProperty, StringProperty
 from bpy.types import FileHandler, Operator, OperatorFileListElement
 
+from .progress import BatchOperator, Progress
 from .drop_plan import DROP_EXTENSIONS, RAW_ANIM_SUFFIX, plan_drop
 
 _MODEL_FILE_NAME_PROPS = (
@@ -107,7 +108,7 @@ def _import_swing(operator, context, armature, path):
     setup_bone_meshes(operator, context, get_swing_mesh_master_collection(context, armature))
 
 
-class SUB_OP_drop_import(Operator):
+class SUB_OP_drop_import(BatchOperator, Operator):
     bl_idname = 'sub.drop_import'
     bl_label = 'Import Smash Files'
     bl_description = (
@@ -127,13 +128,22 @@ class SUB_OP_drop_import(Operator):
         context.window_manager.fileselect_add(self)
         return {'RUNNING_MODAL'}
 
-    def execute(self, context):
+    def batch_steps(self, context):
         paths = [os.path.join(self.directory, entry.name) for entry in self.files if entry.name]
         plan = plan_drop(paths)
         if plan.is_empty():
             self.report({'ERROR'}, 'No Smash files to import (models, .nuanmb, .rawanim, swing.prc, .shpcanim)')
             return {'CANCELLED'}
 
+        total = len(plan.model_folders) + len(plan.stage_lights) + len(plan.shpc_files)
+        if not total:
+            return (yield from self._import_plan(context, plan, None))
+        with Progress(context, total=total + bool(plan.animations), label='Importing files',
+                      modal=getattr(self, '_batch_timer', None) is not None, cancellable=True) as progress:
+            return (yield from self._import_plan(context, plan, progress))
+
+    def _import_plan(self, context, plan, progress):
+        index = 0
         done = []
         failed = 0
         ssp = context.scene.sub_scene_properties
@@ -143,6 +153,9 @@ class SUB_OP_drop_import(Operator):
 
         armatures = []
         for folder in plan.model_folders:
+            if not (yield from progress.before_item(index, os.path.basename(folder))):
+                return {'FINISHED'} if index else {'CANCELLED'}
+            index += 1
             try:
                 armature = _import_model_folder(self, context, folder)
             except Exception as error:
@@ -179,8 +192,11 @@ class SUB_OP_drop_import(Operator):
                 _make_active(context, target)
 
             if plan.animations:
-                from ..anim.import_anim import import_animation_paths
-                imported, anim_failed = import_animation_paths(context, self, plan.animations)
+                if progress:
+                    progress.update(index, 'Animations')
+                    index += 1
+                from ..anim.import_anim import import_animation_steps
+                imported, anim_failed = yield from import_animation_steps(context, self, plan.animations)
                 failed += anim_failed
                 if imported:
                     done.append(f"{_plural(imported, 'animation')} on '{target.name}'")
@@ -191,6 +207,9 @@ class SUB_OP_drop_import(Operator):
                         print(f'Drag and drop: could not update the animation browser: {error}')
 
         for path in plan.stage_lights:
+            if not (yield from progress.before_item(index, os.path.basename(path))):
+                return {'FINISHED'} if index else {'CANCELLED'}
+            index += 1
             from ..stage.light_nuanmb import import_stage_light
             try:
                 import_stage_light(context, path, context.scene.frame_start)
@@ -201,6 +220,9 @@ class SUB_OP_drop_import(Operator):
                 self.report({'ERROR'}, f"Stage light import failed for '{os.path.basename(path)}': {error}")
 
         for path in plan.shpc_files:
+            if not (yield from progress.before_item(index, os.path.basename(path))):
+                return {'FINISHED'} if index else {'CANCELLED'}
+            index += 1
             from ..stage.shpcanim import import_shpcanim
             try:
                 import_shpcanim(context, path)

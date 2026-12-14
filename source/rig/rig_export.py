@@ -327,8 +327,15 @@ def temporary_rig_bake(
     defaults to ``include_material`` and only matters when the armature data
     is layered; otherwise the exporter reads the SAP action directly.
     """
+    yield from rig_export_steps(context, obj, start, end, include_transform, include_material,
+                                include_sap, iter((None,)), sampling_steps=False)
+
+
+def rig_export_steps(context, obj, start, end, include_transform, include_material, include_sap,
+                     write_steps, sampling_steps=False, sampled_transforms=None):
+    """Keep temporary actions alive through writing and unwind them on close."""
     if not needs_bake(obj):
-        yield
+        yield from write_steps
         return
     if end < start:
         raise ValueError('End frame must be greater than or equal to start frame')
@@ -340,7 +347,7 @@ def temporary_rig_bake(
     stack = anim_layers_compat.needs_stack_eval(obj)
     data_stack = include_sap and anim_layers_compat.needs_stack_eval(obj.data)
     if not (include_transform or include_material or data_stack):
-        yield
+        yield from write_steps
         return
     temporary = []
     bases = {pb.name: pb.matrix_basis.copy() for pb in obj.pose.bones}
@@ -385,7 +392,18 @@ def temporary_rig_bake(
             sample_names = [
                 n for n in names if n in always_export or n in dynamic_candidates
             ]
+            # Rest inverses are constant for the entire action.
+            sample_plan = []
+            for name in sample_names:
+                pb = obj.pose.bones[name]
+                parent = pb.parent.name if pb.parent and pb.parent.name in name_set else None
+                rest = pb.bone.matrix_local
+                if parent:
+                    rest = pb.parent.bone.matrix_local.inverted_safe() @ rest
+                sample_plan.append((name, parent, rest.inverted_safe()))
             candidate_samples = {n: [] for n in dynamic_candidates}
+            if sampled_transforms is not None:
+                sampled_transforms.update((n, []) for n in always_export)
             candidate_moved = set()
 
             transform_paths = {
@@ -425,21 +443,23 @@ def temporary_rig_bake(
             # components, arbitrary driver rigs, IK and every unmuted NLA layer
             # see the same live graph.
             for frame in range(int(start), int(end) + 1):
+                if sampling_steps:
+                    yield 0.5 * (frame - start) / (end - start + 1)
                 context.scene.frame_set(frame)
                 context.view_layer.update()
                 evaluated = obj.evaluated_get(context.evaluated_depsgraph_get())
-                for name in sample_names:
-                    pb = evaluated.pose.bones[name]
-                    if pb.parent and pb.parent.name in name_set:
-                        relative = pb.parent.matrix.inverted_safe() @ pb.matrix
-                        rest = (
-                            pb.parent.bone.matrix_local.inverted_safe()
-                            @ pb.bone.matrix_local
-                        )
-                        basis = rest.inverted_safe() @ relative
-                    else:
-                        basis = pb.bone.matrix_local.inverted_safe() @ pb.matrix
-                    if name in always_export:
+                bones = evaluated.pose.bones
+                parent_inverses = {}
+                for name, parent, rest_inv in sample_plan:
+                    relative = bones[name].matrix
+                    if parent:
+                        if parent not in parent_inverses:
+                            parent_inverses[parent] = bones[parent].matrix.inverted_safe()
+                        relative = parent_inverses[parent] @ relative
+                    basis = rest_inv @ relative
+                    if name in always_export and sampled_transforms is not None:
+                        sampled_transforms[name].append(basis.decompose())
+                    elif name in always_export:
                         writer.stash_matrix_basis(
                             obj.pose.bones[name], frame, basis, rotation_mode='QUATERNION'
                         )
@@ -467,6 +487,11 @@ def temporary_rig_bake(
                                 )
             # Only write unkeyed constrained/driven bones that actually moved away from rest.
             for name in candidate_moved:
+                if sampling_steps:
+                    yield
+                if sampled_transforms is not None:
+                    sampled_transforms[name] = [basis.decompose() for _, basis in candidate_samples[name]]
+                    continue
                 pose_bone = obj.pose.bones[name]
                 for frame, basis in candidate_samples[name]:
                     writer.stash_matrix_basis(
@@ -479,7 +504,8 @@ def temporary_rig_bake(
                     continue
                 for frame, value in samples:
                     material_writer.stash_channel(key[0], key[1], frame, value, sap_channels[key])
-            writer.flush(action)
+            if sampled_transforms is None:
+                writer.flush(action)
             if stack:
                 anim.use_nla = False
             assign_action(anim, action)
@@ -506,7 +532,7 @@ def temporary_rig_bake(
                 if data_stack:
                     data_anim.use_nla = False
                 assign_action(data_anim, sap)
-            yield
+            yield from write_steps
     finally:
         for action in temporary:
             bpy.data.actions.remove(action)

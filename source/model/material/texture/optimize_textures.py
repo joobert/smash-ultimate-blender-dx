@@ -7,7 +7,7 @@ import bpy
 from bpy.props import BoolProperty, CollectionProperty, EnumProperty, IntProperty, StringProperty
 
 from . import ai_upscale
-from ....core.progress import Progress
+from ....core.progress import BatchOperator, Progress
 from .default_textures import generated_default_texture_name_value
 
 
@@ -117,7 +117,7 @@ class SUB_OP_install_ai_upscaler(bpy.types.Operator):
         return {'FINISHED'}
 
 
-class SUB_OP_optimize_textures(bpy.types.Operator):
+class SUB_OP_optimize_textures(BatchOperator, bpy.types.Operator):
     bl_idname = "sub.optimize_textures"
     bl_label = "Resize Textures"
     bl_description = "Preview and downsample or upscale the textures of the active Ultimate material"
@@ -227,7 +227,7 @@ class SUB_OP_optimize_textures(bpy.types.Operator):
         column.prop(self, 'ai_on_data')
         column.label(text="Normal and data maps get a plain resize unless included above.", icon='INFO')
 
-    def execute(self, context):
+    def batch_steps(self, context):
         if not self.textures:
             self.prepare(context)
         use_ai = self.use_ai and ai_upscale.installed()
@@ -241,8 +241,11 @@ class SUB_OP_optimize_textures(bpy.types.Operator):
             if item.target() != tuple(image.size):
                 work.append((item, image))
         changed = ai_count = 0
-        with Progress(context, total=len(work), label='Resizing textures', cursor_badge=False) as progress:
+        with Progress(context, total=len(work), label='Resizing textures', cursor_badge=False,
+                      cancellable=True, modal=getattr(self, '_batch_timer', None) is not None) as progress:
             for index, (item, image) in enumerate(work):
+                if not (yield from progress.before_item(index, image.name)):
+                    break
                 try:
                     if item.mode == 'UP':
                         ai_count += ai_upscale.upscale_image(

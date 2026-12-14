@@ -4,9 +4,9 @@ import bpy
 import mathutils
 from mathutils import Vector
 
+from ...core.progress import BatchOperator, Progress
 from ...core.blender_compat import assign_action, assign_bone_to_collection, ensure_bone_collection
 from ...anim.fcurve_compat import collect_actions_for_armatures
-from ...core.progress import Progress
 from ...anim.layers import anim_layers_compat
 from .apply_ik_animation import (
     action_bake_frame_range,
@@ -249,7 +249,7 @@ class SUB_OP_bulk_ik_pick_bone(bpy.types.Operator):
         return {"FINISHED"}
 
 
-class SUB_OP_bulk_ik_match_all(bpy.types.Operator):
+class SUB_OP_bulk_ik_match_all(BatchOperator, bpy.types.Operator):
     """Create leg IK and match FK to IK for every loaded animation on the armature"""
     bl_description = 'Create leg IK and match FK to IK for every loaded animation on the armature'
     bl_idname = "sub.bulk_ik_match_all"
@@ -289,7 +289,7 @@ class SUB_OP_bulk_ik_match_all(bpy.types.Operator):
             layout.prop(self, "reference_frame")
         _draw_bulk_ik_bone_pickers(layout, context, ssp)
 
-    def execute(self, context):
+    def batch_steps(self, context):
         armature_object = context.object
         ssp = context.scene.sub_scene_properties
         bone_names = _leg_bone_names(ssp)
@@ -326,17 +326,17 @@ class SUB_OP_bulk_ik_match_all(bpy.types.Operator):
             bpy.ops.object.mode_set(mode="POSE")
 
         total_actions = len(actions)
-        badge = Progress(context, total=total_actions, label='Bulk IK', cancellable=True)
+        badge = Progress(context, total=total_actions, label='Bulk IK', cancellable=True,
+                         modal=getattr(self, '_batch_timer', None) is not None)
         badge.__enter__()
         cancelled_at = None
 
         processed = 0
         try:
             for action_index, action in enumerate(actions):
-                if badge.cancel_requested:
+                if not (yield from badge.before_item(action_index, action.name)):
                     cancelled_at = action_index
                     break
-                badge.update(action_index, action.name)
 
                 assign_action(armature_object.animation_data, action)
                 fr_start, fr_end = action_bake_frame_range(
@@ -388,7 +388,7 @@ class SUB_OP_bulk_ik_match_all(bpy.types.Operator):
             context.scene.frame_set(original_frame)
 
 
-class SUB_OP_bulk_ik_bake_all(bpy.types.Operator):
+class SUB_OP_bulk_ik_bake_all(BatchOperator, bpy.types.Operator):
     """Bake IK to FK for every loaded animation, then remove the IK rig"""
     bl_description = 'Bake IK to FK for every loaded animation, then remove the IK rig'
     bl_idname = "sub.bulk_ik_bake_all"
@@ -421,7 +421,7 @@ class SUB_OP_bulk_ik_bake_all(bpy.types.Operator):
         draw_exo_toggle(layout, self, context.object)
         _draw_bulk_ik_bone_pickers(layout, context, ssp)
 
-    def execute(self, context):
+    def batch_steps(self, context):
         armature_object = context.object
         ssp = context.scene.sub_scene_properties
         bone_names = _leg_bone_names(ssp)
@@ -457,7 +457,8 @@ class SUB_OP_bulk_ik_bake_all(bpy.types.Operator):
         from .. import exo_bake
         bake_exo = self.bake_exo and exo_bake.has_exo_bones(armature_object)
         total_actions = len(actions)
-        badge = Progress(context, total=total_actions, label='Baking IK to FK', cancellable=True)
+        badge = Progress(context, total=total_actions, label='Baking IK to FK', cancellable=True,
+                         modal=getattr(self, '_batch_timer', None) is not None)
         badge.__enter__()
         cancelled_at = None
 
@@ -477,10 +478,9 @@ class SUB_OP_bulk_ik_bake_all(bpy.types.Operator):
         try:
             with anim_layers_compat.layer_edit_session(armature_object, context):
                 for action_index, action in enumerate(actions):
-                    if badge.cancel_requested:
+                    if not (yield from badge.before_item(action_index, action.name)):
                         cancelled_at = action_index
                         break
-                    badge.update(action_index, action.name)
 
                     assign_action(armature_object.animation_data, action)
                     # Switch animation and its keyed IK/FK settings together.

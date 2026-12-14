@@ -35,6 +35,7 @@ from .core import (
     blocking_results,
     counts,
     run_checks,
+    run_check_steps,
     run_fix,
 )
 
@@ -687,6 +688,11 @@ def preflight(context, operator, scope='ALL', actions=None) -> bool:
     "Block Invalid Exports" on. Materials are never blocking; the model exporter
     converts them up front from its own file-browser option.
     """
+    from ..core.progress import finish_steps
+    return finish_steps(preflight_steps(context, operator, scope, actions))
+
+
+def preflight_steps(context, operator, scope, actions, progress=None):
     state = getattr(context.scene, 'sub_doctor', None)
     if state is None or not state.run_before_export:
         return True
@@ -694,7 +700,21 @@ def preflight(context, operator, scope='ALL', actions=None) -> bool:
     # Textures are only written with the material file and the texture option both on.
     writes_textures = getattr(operator, 'include_numatb', True) and getattr(operator, 'include_nutexb', True)
     skip = () if writes_textures else ('textures',)
-    results = run_checks(context, _scopes_for(scope), actions=actions, skip_check_ids=skip)
+    if progress is None:
+        results = run_checks(context, _scopes_for(scope), actions=actions, skip_check_ids=skip)
+    else:
+        checks = run_check_steps(context, _scopes_for(scope), actions=actions, skip_check_ids=skip)
+        while True:
+            try:
+                name = next(checks)
+            except StopIteration as done:
+                results = done.value
+                break
+            progress.update(0, f'Checking {name}')
+            yield
+            if progress.cancel_requested:
+                checks.close()
+                return False
     store_results(state, results, scope)
 
     if not results:

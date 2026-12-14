@@ -116,7 +116,65 @@ with tempfile.TemporaryDirectory() as folder:
     assert bpy.context.scene.frame_current == 4
     assert bpy.context.scene.frame_subframe == 0.5
 
-# Export must not use any UI, timer, or progress API, even in a GUI context.
+    # Esc at the next file boundary keeps completed imports and releases the UI.
+    progress = importlib.import_module(MODULE + '.source.core.progress')
+    paths = sorted(Path(folder).glob('*.nuanmb'))
+    succeeded = []
+    operator = SimpleNamespace(report=lambda *args: None, _batch_timer=object())
+    steps = import_anim.import_animation_steps(bpy.context, operator, paths, succeeded)
+    assert next(steps) is progress.SHOW_PROGRESS
+    assert not bpy.context.scene.tool_settings.use_keyframe_insert_auto
+    next(steps)
+    progress._stack[-1].request_cancel()
+    assert progress.finish_steps(steps) == (1, 0)
+    assert succeeded == paths[:1]
+    assert not progress._stack
+    assert bpy.context.scene.tool_settings.use_keyframe_insert_auto
+
+    result = bpy.ops.sub.drop_import(directory=folder, files=[{'name': path.name} for path in paths])
+    assert result == {'FINISHED'}
+    assert not progress._stack
+
+# Object motion and existing Trans animation must compose in the exported pose.
+baker = importlib.import_module(MODULE + '.source.anim.retargeting.fast_bake')
+curves = importlib.import_module(MODULE + '.source.anim.fcurve_compat')
+for sparse in (False, True):
+    bpy.ops.object.armature_add()
+    rig = bpy.context.object
+    root = rig.pose.bones[0]
+    root.name = 'Trans'
+    for frame in (1, 3):
+        rig.location = (5 + frame, 2, 1)
+        rig.rotation_euler.z = frame * 0.2
+        rig.scale = (1 + frame * 0.1,) * 3
+        root.location.y = frame * 0.5
+        root.keyframe_insert('location', frame=frame)
+        for path in ('location', 'rotation_euler', 'scale'):
+            rig.keyframe_insert(path, frame=frame)
+    reference = []
+    for frame in range(1, 4):
+        bpy.context.scene.frame_set(frame)
+        reference.append(rig.matrix_world @ root.matrix)
+    placement = rig.matrix_world.copy()
+    pairs = baker.bake_visual_actions(bpy.context, rig, rig, [rig.animation_data.action],
+                                      parallel=False, skip_unkeyed=sparse)
+    paths = {fc.data_path for fc in curves.get_all_action_fcurves(pairs[0][1], id_type='OBJECT')}
+    assert paths and all(path.startswith('pose.bones["Trans"].') for path in paths), paths
+    for frame, expected in enumerate(reference, 1):
+        bpy.context.scene.frame_set(frame)
+        for actual, wanted in ((rig.matrix_world, placement), (rig.matrix_world @ root.matrix, expected)):
+            assert max(abs(a - b) for r, s in zip(actual, wanted) for a, b in zip(r, s)) < 2e-5
+    messages = []
+    reporter = SimpleNamespace(report=lambda type, message: messages.append(message))
+    with tempfile.TemporaryDirectory() as folder:
+        output = Path(folder) / 'root.nuanmb'
+        export.export_model_anim_fast(bpy.context, reporter, rig, str(output), True, False, False, 1, 3)
+        assert not any('Object Mode' in message for message in messages), messages
+        anim = export.ssbh_data_py.anim_data.read_anim(str(output))
+        values = next(n.tracks[0].values for g in anim.groups for n in g.nodes if n.name == 'Trans')
+        assert len(values) == 3 and list(values[0].translation) != list(values[-1].translation)
+
+# Single export stays synchronous even in a GUI context.
 class NoExportUI:
     def __getattr__(self, name):
         raise AssertionError(f'Export accessed UI API: {name}')

@@ -12,6 +12,7 @@ import os
 import re
 
 import bpy
+import numpy as np
 
 from mathutils import Matrix
 
@@ -204,8 +205,10 @@ def _action_key_frames(action):
 
     frames = []
     for fcurve in get_all_action_fcurves(action):
-        for keyframe in fcurve.keyframe_points:
-            frames.append(float(keyframe.co[0]))
+        points = fcurve.keyframe_points
+        if points:
+            # F-curve keys are time ordered. Only their bounds affect the check.
+            frames.extend((points[0].co.x, points[-1].co.x))
     return frames
 
 
@@ -932,12 +935,16 @@ def check_nan_transforms(scene):
     from ..anim.fcurve_compat import get_all_action_fcurves
 
     for owner, action in scene.actions:
+        yield action.name
         bad_curves = []
         for fcurve in get_all_action_fcurves(action):
-            for keyframe in fcurve.keyframe_points:
-                if not _is_finite(keyframe.co):
-                    bad_curves.append(f'{fcurve.data_path}[{fcurve.array_index}]')
-                    break
+            points = fcurve.keyframe_points
+            if not points:
+                continue
+            coords = np.empty(len(points) * 2, dtype=np.float32)
+            points.foreach_get('co', coords)
+            if not np.isfinite(coords).all():
+                bad_curves.append(f'{fcurve.data_path}[{fcurve.array_index}]')
         if bad_curves:
             results.append(DoctorResult(
                 check_id='nan_transforms',
@@ -949,7 +956,7 @@ def check_nan_transforms(scene):
                 sub_target=action.name,
                 blocking=True,
             ))
-    return results
+    yield from results
 
 
 @check(
@@ -1100,11 +1107,12 @@ def check_unbaked_bl_controls(scene):
 
     results = []
     if scene.armature is None:
-        return results
+        return
 
     pose_bone_names = {bone.name for bone in scene.armature.pose.bones}
 
     for owner, action in scene.actions:
+        yield action.name
         if owner.type != 'ARMATURE':
             continue
         animated_controls = set()
@@ -1162,7 +1170,7 @@ def check_unbaked_bl_controls(scene):
                 fix_is_safe=False,
                 payload={'armature': owner.name, 'action': action.name},
             ))
-    return results
+    yield from results
 
 
 @check(
@@ -1178,6 +1186,7 @@ def check_action_slots(scene):
     results = []
 
     for owner, action in scene.actions:
+        yield action.name
         if uses_legacy_action_fcurves(action):
             continue
 
@@ -1255,7 +1264,7 @@ def check_action_slots(scene):
                     fix_is_safe=True,
                     payload={'owner': owner.name, 'action': action.name},
                 ))
-    return results
+    yield from results
 
 
 @check(
@@ -1388,6 +1397,7 @@ def check_action_frame_range(scene):
     frame_end = scene.scene.frame_end
 
     for owner, action in scene.actions:
+        yield action.name
         frames = _action_key_frames(action)
         if not frames:
             results.append(DoctorResult(
@@ -1422,7 +1432,7 @@ def check_action_frame_range(scene):
                     'last': int(math.ceil(last)),
                 },
             ))
-    return results
+    yield from results
 
 
 def _image_has_no_data(image) -> bool:

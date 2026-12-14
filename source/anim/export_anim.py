@@ -2,7 +2,7 @@ import bpy
 import mathutils
 import math
 import re
-#import numpy as np
+import numpy as np
 import time
 import cProfile
 import pstats
@@ -17,6 +17,7 @@ from bpy.props import IntProperty, StringProperty, BoolProperty, CollectionPrope
 from pathlib import Path
 
 from ...dependencies import ssbh_data_py
+from ..core.progress import BatchOperator, SHOW_PROGRESS, finish_steps
 from .import_anim import get_hierarchy_order
 from .fcurve_compat import get_all_action_fcurves, get_fcurves, get_fcurves_for_assigned_slot
 from .raw_anim import (
@@ -544,9 +545,12 @@ class SUB_OP_deselect_all_actions(Operator):
         return {'FINISHED'}
 
 class AnimationExport:
-    """Run exports synchronously, as before 5d3d8da, and restore scene state."""
+    """Single exports run synchronously. Batches share the same restoration guard."""
 
     def execute(self, context):
+        return finish_steps(self.batch_steps(context))
+
+    def batch_steps(self, context):
         obj = context.active_object
         scene = context.scene
         frame = (scene.frame_current, scene.frame_subframe)
@@ -557,14 +561,8 @@ class AnimationExport:
                             getattr(anim, 'action_slot', None) if anim else None))
         auto_key = scene.tool_settings.use_keyframe_insert_auto
         scene.tool_settings.use_keyframe_insert_auto = False
-        steps = None
         try:
-            steps = self.export_steps(context)
-            while True:
-                try:
-                    next(steps)
-                except StopIteration as done:
-                    return done.value or {'FINISHED'}
+            return (yield from self.export_steps(context)) or {'FINISHED'}
         finally:
             # Attempt every restoration even when a datablock was removed or a
             # generator finalizer fails. There is no persistent export job state.
@@ -574,8 +572,6 @@ class AnimationExport:
                     callback()
                 except Exception as exc:
                     errors.append(exc)
-            if steps is not None:
-                restore(steps.close)
             for owner, had_animation, action, slot in actions:
                 def restore_action():
                     if had_animation:
@@ -593,7 +589,7 @@ class AnimationExport:
                 self.report({'WARNING'}, f'Could not restore animation state: {error}')
 
 
-class SUB_OP_batch_export_anim(AnimationExport, Operator):
+class SUB_OP_batch_export_anim(BatchOperator, AnimationExport, Operator):
     bl_idname = 'sub.batch_export_anim'
     bl_label = 'Batch Export Animations'
     bl_description = 'Export the selected actions as .nuanmb animation files'
@@ -702,6 +698,7 @@ class SUB_OP_batch_export_anim(AnimationExport, Operator):
         return {'RUNNING_MODAL'}
 
     def cancel(self, context):
+        BatchOperator.cancel(self, context)
         _restore_victim_thrown_preset(context)
     
     def draw(self, context):
@@ -755,9 +752,8 @@ class SUB_OP_batch_export_anim(AnimationExport, Operator):
         fcurves = get_fcurves(action)
         if fcurves:
             for fcurve in fcurves:
-                for keyframe in fcurve.keyframe_points:
-                    if keyframe.co[0] > last_frame:
-                        last_frame = int(keyframe.co[0])
+                if fcurve.keyframe_points:
+                    last_frame = max(last_frame, int(fcurve.keyframe_points[-1].co.x))
         return max(last_frame, 1)  # Ensure we always have at least 1 frame
     
     def export_steps(self, context):
@@ -776,10 +772,6 @@ class SUB_OP_batch_export_anim(AnimationExport, Operator):
         # Collect the actions selected for export before the preflight, so the
         # doctor checks exactly those and never every action in the file.
         selected_actions = [item for item in ssp.action_export_list if item.export]
-
-        from ..doctor import preflight
-        if not preflight(context, self, 'ANIM', actions=[item.action for item in selected_actions]):
-            return {'CANCELLED'}
 
         # Store current action
         current_action = None
@@ -813,7 +805,21 @@ class SUB_OP_batch_export_anim(AnimationExport, Operator):
         # Layered objects get every NLA/AL field restored after the batch.
         native_overlays = data_overlay.overlay_tracks(obj.data.animation_data)
         guard = layers.snapshot(obj, context) if (layered or nla or native_overlays) else nullcontext()
-        with Progress(context, total=total_count, label='Exporting animations', cancellable=True) as progress, guard:
+        modal = getattr(self, '_batch_timer', None) is not None
+        with Progress(context, total=total_count, label='Exporting animations', cancellable=True, modal=modal) as progress, guard:
+            progress.update(0, 'Checking actions')
+            yield SHOW_PROGRESS
+            if progress.cancel_requested:
+                return {'CANCELLED'}
+            actions = [item.action for item in selected_actions]
+            if modal:
+                from ..doctor.ui import preflight_steps
+                ready = yield from preflight_steps(context, self, 'ANIM', actions, progress)
+            else:
+                from ..doctor import preflight
+                ready = preflight(context, self, 'ANIM', actions=actions)
+            if not ready:
+                return {'CANCELLED'}
             if not apply_layers:
                 for track in native_overlays:
                     track.mute = True
@@ -823,10 +829,9 @@ class SUB_OP_batch_export_anim(AnimationExport, Operator):
                 if not item.export:
                     continue
                 # Esc stops between animations: every file already written stays.
-                if progress.cancel_requested:
+                if not (yield from progress.before_item(index, item.name)):
                     cancelled_at = index
                     break
-                progress.update(index, item.name)
 
                 action_name = item.name
                 # Set the action on the object (the base layer with Animation Layers).
@@ -904,7 +909,8 @@ class SUB_OP_batch_export_anim(AnimationExport, Operator):
                 except Exception as e:
                     self.report({'ERROR'}, f"Failed to export {safe_name}: {str(e)}")
         
-            progress.update(total_count)
+            if cancelled_at is None:
+                progress.update(total_count)
 
         # Clear transient preset flags
         ssp.anim_preset_force_override_translation = False
@@ -1338,116 +1344,78 @@ class SUB_OP_anim_export(AnimationExport, Operator):
 
         return {'FINISHED'}
            
-class Location():
-    def __init__(self, x, y, z):
-        self.x: float = x
-        self.y: float = y
-        self.z: float = z
-    def __repr__(self) -> str:
-        return f'[{self.x=}, {self.y=}, {self.z=}]'
-
-class Rotation():
-    def __init__(self, w, x, y, z):
-        self.w: float = w
-        self.x: float = x
-        self.y: float = y
-        self.z: float = z
-    def __repr__(self) -> str:
-        return f'[{self.w=}, {self.x=}, {self.y=}, {self.z=}]'
-
-class Scale():
-    def __init__(self, x, y, z):
-        self.x: float = x
-        self.y: float = y
-        self.z: float = z
-    def __repr__(self) -> str:
-        return f'[{self.x=}, {self.y=}, {self.z=}]'
-
-class EulerXYZ():
-    def __init__(self, x, y, z):
-        self.x: float = x
-        self.y: float = y
-        self.z: float = z
-    def __repr__(self) -> str:
-        return f'[{self.x=}, {self.y=}, {self.z=}]'
+def _curve_samples(curve, frames, key_times):
+    # Baked clips commonly have one key on each integer frame. Verify every
+    # timestamp before skipping Blender's interpolation and extrapolation.
+    points = curve.keyframe_points
+    if len(points) == len(frames) and not curve.modifiers and not curve.sampled_points:
+        coords = np.empty((len(frames), 2), dtype=np.float32)
+        points.foreach_get('co', coords.ravel())
+        if np.array_equal(coords[:, 0], key_times):
+            return coords[:, 1].tolist()
+    return list(map(curve.evaluate, frames))
 
 
-def _ssbh_quaternion(xyzw) -> Quaternion:
-    return Quaternion((xyzw[3], xyzw[0], xyzw[1], xyzw[2]))
+def _curve_transforms(channels, mode, count):
+    """Combine component curves, sharing defaults for unkeyed axes."""
+    zeros = [0.0] * count
+    ones = [1.0] * count
+    def vectors(prop, defaults):
+        return zip(*(channels.get((prop, i), default) for i, default in enumerate(defaults)))
 
-
-def _rotation_basis_matrix(bone, index, quat_values, euler_values, bones_with_euler, bones_with_quat):
-    mode = getattr(bone, 'rotation_mode', 'QUATERNION') or 'QUATERNION'
-    use_euler = (
-        bone.name in bones_with_euler
-        and mode not in {'QUATERNION', 'AXIS_ANGLE'}
-    )
-    if not use_euler and bone.name in bones_with_euler and bone.name not in bones_with_quat:
-        use_euler = True
-    if use_euler:
-        euler = euler_values[bone.name][index]
-        rot = Euler((euler.x, euler.y, euler.z), mode)
-        return rot.to_matrix().to_4x4()
-    rot_basis_vec = quat_values[bone.name][index]
-    rot_basis_quat = Quaternion((rot_basis_vec.w, rot_basis_vec.x, rot_basis_vec.y, rot_basis_vec.z))
-    if rot_basis_quat.magnitude > 1e-8:
-        rot_basis_quat.normalize()
+    locations = vectors('location', (zeros, zeros, zeros))
+    scales = vectors('scale', (ones, ones, ones))
+    props = {prop for prop, axis in channels}
+    if 'rotation_euler' in props and (mode not in {'QUATERNION', 'AXIS_ANGLE'}
+                                      or 'rotation_quaternion' not in props):
+        order = mode if mode not in {'QUATERNION', 'AXIS_ANGLE'} else 'XYZ'
+        rotations = (Euler(v, order) for v in vectors('rotation_euler', (zeros, zeros, zeros)))
     else:
-        rot_basis_quat = Quaternion((1.0, 0.0, 0.0, 0.0))
-    return rot_basis_quat.to_matrix().to_4x4()
+        rotations = map(Quaternion, vectors('rotation_quaternion', (ones, zeros, zeros, zeros)))
+    return zip(locations, rotations, scales)
+
 
 _Y_UP_TO_Z_UP = Matrix.Rotation(math.radians(90.0), 4, 'X')
 _X_MAJOR_TO_Y_MAJOR = Matrix.Rotation(math.radians(-90.0), 4, 'Z')
 
 
+_AXIS_CHANGE = Matrix(((0, 1, 0, 0), (-1, 0, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1)))
+_AXIS_CHANGE_INV = _AXIS_CHANGE.inverted()
+
+
 def get_smash_transform(m) -> Matrix:
-    # This is the inverse of the get_blender_transform permutation matrix.
-    # https://en.wikipedia.org/wiki/Matrix_similarity
-    p = Matrix([
-        [0, 1, 0, 0],
-        [-1, 0, 0, 0],
-        [0, 0, 1, 0],
-        [0, 0, 0, 1]
-    ])
-    # Perform the transformation m in Blender's basis and convert back to Ultimate.
-    try:
-        return p @ m @ p.inverted()
-    except ValueError:
-        # If inversion fails, the matrix is singular - this shouldn't happen for p but handle it gracefully
-        raise ValueError("Cannot compute Smash transform: input matrix is singular")
+    return _AXIS_CHANGE @ m @ _AXIS_CHANGE_INV
 
 
 def get_smash_root_matrix(blender_pose_matrix) -> Matrix:
     """Inverse of anim import: bone.matrix = RotX(90) @ smash @ RotZ(-90)."""
     return _Y_UP_TO_Z_UP.inverted() @ blender_pose_matrix @ _X_MAJOR_TO_Y_MAJOR.inverted()
 
-def transform_group_fix_floating_point_inaccuracies(trans_group: ssbh_data_py.anim_data.GroupData):
-    from math import isclose
-    for node in trans_group.nodes:
-        track = node.tracks[0]
-        if len(track.values) <= 1:
-            continue
-        first_transform = track.values[0]
-        for index, val in enumerate(first_transform.scale):
-            if isclose(val, 1, abs_tol=.00001):
-                first_transform.scale[index] = 1
-        for current_transform_index, current_transform in enumerate(track.values[1:], start=1):
-            # To avoid quaternion math issues, have to check if every value is close and replace the entire quaternion,
-            #  not just the 'x' or 'y' or 'z' or 'w'
-            all_rot_vals_close = True
-            for i in (0,1,2,3):
-                if not isclose(current_transform.rotation[i], first_transform.rotation[i], abs_tol=.00001):
-                    all_rot_vals_close = False
-            if all_rot_vals_close is True:
-                track.values[current_transform_index].rotation = first_transform.rotation
-            
-            for i in (0,1,2):
-                if isclose(current_transform.scale[i], first_transform.scale[i], abs_tol=.00001):
-                    track.values[current_transform_index].scale[i] = first_transform.scale[i]
-            
-            for i in (0,1,2):
-                if isclose(current_transform.translation[i], first_transform.translation[i], abs_tol=.00001):
-                    track.values[current_transform_index].translation[i] = first_transform.translation[i]
+def _snap_transform_values(values):
+    """Remove tiny changes from constant channels before compression."""
+    if len(values) <= 1:
+        return
+    close = math.isclose
+    first = values[0]
+    scale, rotation, translation = first.scale, first.rotation, first.translation
+    for axis, value in enumerate(scale):
+        if close(value, 1, abs_tol=0.00001):
+            scale[axis] = 1
+    for current in values[1:]:
+        # Quaternion components must be snapped as a unit.
+        q = current.rotation
+        for axis in range(4):
+            if not close(q[axis], rotation[axis], abs_tol=0.00001):
+                break
+        else:
+            current.rotation = rotation
+        s, t = current.scale, current.translation
+        for axis in range(3):
+            if close(s[axis], scale[axis], abs_tol=0.00001):
+                s[axis] = scale[axis]
+            if close(t[axis], translation[axis], abs_tol=0.00001):
+                t[axis] = translation[axis]
+
 
 def save_ssbh_anim_data(ssbh_anim_data, filepath, operator=None, action=None):
     """Validate optional motion edits before export, then commit after saving."""
@@ -1561,8 +1529,7 @@ def export_model_anim_fast(*args, **kwargs):
 
 
 def export_model_anim_fast_steps(context, operator: bpy.types.Operator, arma: bpy.types.Object, filepath, include_transform_track, include_material_track, include_visibility_track, first_blender_frame, last_blender_frame, transform_compensate_scale: bool = False, transform_override_translation: bool = False, transform_override_rotation: bool = False, transform_override_scale: bool = False, transform_override_compensate_scale: bool = False, override_bone_names: list[str] | None = None, use_exclude_list: bool = True, transform_keep_bone_names: list[str] | None = None, strip_translation: bool = False):
-    from contextlib import nullcontext
-    from ..rig.ik.apply_ik_animation import temporary_export_bake
+    from ..rig.rig_export import rig_export_steps
     from .layers import data_layers, anim_layers_compat as layers
     from ..swing.live_physics import suspend
     from .throw_preview import without_link
@@ -1579,12 +1546,19 @@ def export_model_anim_fast_steps(context, operator: bpy.types.Operator, arma: bp
                 operator.report(type={'WARNING'}, message=f"The Armature's \"Object Mode\" location/rotation/scale was keyframed on layer action \"{action.name}\", this will not be exported! Keyframe a bone's location/rotation/scale in Pose Mode instead!")
                 break
     include_sap = include_material_track or include_visibility_track
-    bake = temporary_export_bake(context, arma, first_blender_frame, last_blender_frame, include_transform_track, include_material_track, include_sap) if include_transform_track or include_sap else nullcontext()
-    with suspend(arma), without_link(context, arma), bake:
-        yield from _export_model_anim_fast_steps(context, operator, arma, filepath, include_transform_track, include_material_track, include_visibility_track, first_blender_frame, last_blender_frame, transform_compensate_scale, transform_override_translation, transform_override_rotation, transform_override_scale, transform_override_compensate_scale, override_bone_names, use_exclude_list, transform_keep_bone_names, strip_translation)
+    with suspend(arma), without_link(context, arma):
+        sampled_transforms = {}
+        write = _export_model_anim_fast_steps(context, operator, arma, filepath, include_transform_track, include_material_track, include_visibility_track, first_blender_frame, last_blender_frame, transform_compensate_scale, transform_override_translation, transform_override_rotation, transform_override_scale, transform_override_compensate_scale, override_bone_names, use_exclude_list, transform_keep_bone_names, strip_translation, sampled_transforms)
+        if include_transform_track or include_sap:
+            yield from rig_export_steps(context, arma, first_blender_frame, last_blender_frame,
+                                        include_transform_track, include_material_track, include_sap, write,
+                                        sampling_steps=getattr(operator, '_batch_timer', None) is not None,
+                                        sampled_transforms=sampled_transforms)
+        else:
+            yield from write
 
 
-def _export_model_anim_fast_steps(context, operator: bpy.types.Operator, arma: bpy.types.Object, filepath, include_transform_track, include_material_track, include_visibility_track, first_blender_frame, last_blender_frame, transform_compensate_scale: bool = False, transform_override_translation: bool = False, transform_override_rotation: bool = False, transform_override_scale: bool = False, transform_override_compensate_scale: bool = False, override_bone_names: list[str] | None = None, use_exclude_list: bool = True, transform_keep_bone_names: list[str] | None = None, strip_translation: bool = False):
+def _export_model_anim_fast_steps(context, operator: bpy.types.Operator, arma: bpy.types.Object, filepath, include_transform_track, include_material_track, include_visibility_track, first_blender_frame, last_blender_frame, transform_compensate_scale: bool = False, transform_override_translation: bool = False, transform_override_rotation: bool = False, transform_override_scale: bool = False, transform_override_compensate_scale: bool = False, override_bone_names: list[str] | None = None, use_exclude_list: bool = True, transform_keep_bone_names: list[str] | None = None, strip_translation: bool = False, sampled_transforms=None):
     if last_blender_frame < first_blender_frame:
         raise ValueError('End frame must be greater than or equal to start frame')
     from ..rig.rig_export import export_bone_names
@@ -1598,44 +1572,17 @@ def _export_model_anim_fast_steps(context, operator: bpy.types.Operator, arma: b
 
     # Gather Groups
     if include_transform_track:
-        # First gather the blender animation data, then create the ssbh data
-        # Create value dicts ahead of time
-        bone_name_to_location_values: dict[str, list[Location]] = {}
-        bone_name_to_rotation_values: dict[str, list[Rotation]] = {}
-        bone_name_to_euler_values: dict[str, list[EulerXYZ]] = {}
-        bone_name_to_scale_values: dict[str, list[Scale]] = {}
-        bones_with_quat: set[str] = set()
-        bones_with_euler: set[str] = set()
-        bone_to_rel_matrix_local = {}
+        frames = range(first_blender_frame, last_blender_frame + 1)
+        key_times = np.arange(frames.start, frames.stop, dtype=np.float32)
+        channels = {}
+        sampled = sampled_transforms or {}
+        animated_pose_bones = {arma.pose.bones[name] for name in sampled
+                               if transform_keep_names is None or name in transform_keep_names}
         reordered_pose_bones = [
             bone for bone in get_hierarchy_order(list(arma.pose.bones))
             if bone.name in export_names
         ]
-
-        # Fill value dicts with default values. Not every bone will be animated, so for these the default values of a matrix basis will be needed
-        for pose_bone in reordered_pose_bones:
-            yield
-            bone_name_to_location_values[pose_bone.name] = [Location(0.0, 0.0, 0.0) for _ in range(first_blender_frame, last_blender_frame + 1)]
-            bone_name_to_rotation_values[pose_bone.name] = [Rotation(1.0, 0.0, 0.0, 0.0) for _ in range(first_blender_frame, last_blender_frame + 1)]
-            bone_name_to_euler_values[pose_bone.name] = [EulerXYZ(0.0, 0.0, 0.0) for _ in range(first_blender_frame, last_blender_frame + 1)]
-            bone_name_to_scale_values[pose_bone.name] = [Scale(1.0, 1.0, 1.0) for _ in range(first_blender_frame, last_blender_frame + 1)]
-            if pose_bone.parent: # non-root bones
-                bone_to_rel_matrix_local[pose_bone] = pose_bone.parent.bone.matrix_local.inverted() @ pose_bone.bone.matrix_local
-            else: # root bones
-                bone_to_rel_matrix_local[pose_bone] = pose_bone.bone.matrix_local
-
-        # Go through the pose bones' fcurves and store all the values at each frame.
-        animated_pose_bones: set[bpy.types.PoseBone] = set()
-        
-        def _ensure_export_bone(bone_name):
-            if bone_name in bone_name_to_location_values:
-                return
-            nframes = last_blender_frame - first_blender_frame + 1
-            bone_name_to_location_values[bone_name] = [Location(0.0, 0.0, 0.0) for _ in range(nframes)]
-            bone_name_to_rotation_values[bone_name] = [Rotation(1.0, 0.0, 0.0, 0.0) for _ in range(nframes)]
-            bone_name_to_euler_values[bone_name] = [EulerXYZ(0.0, 0.0, 0.0) for _ in range(nframes)]
-            bone_name_to_scale_values[bone_name] = [Scale(1.0, 1.0, 1.0) for _ in range(nframes)]
-            operator.report({'INFO'}, f"Added missing bone '{bone_name}' to animation export data")
+        yield 0.5
 
         from ..rig.ik import ik_channels
         stored_ik_paths = set()
@@ -1649,8 +1596,9 @@ def _export_model_anim_fast_steps(context, operator: bpy.types.Operator, arma: b
                 stored_ik_paths.add(pose_bone.path_from_id() + '["' + ik_channels.POLE_ANGLE_PROP + '"]')
 
         object_level_transform_reported = False
-        for fcurve in get_all_action_fcurves(arma.animation_data.action):
-            yield
+        curves = get_all_action_fcurves(arma.animation_data.action)
+        for curve_index, fcurve in enumerate(curves):
+            yield 0.55 + 0.15 * curve_index / len(curves)
             # Skip empty fcurves (no keyframes, sampled points, or modifiers) so
             # bones without keyframes are never exported.
             if not (len(fcurve.keyframe_points) or len(fcurve.sampled_points) or len(fcurve.modifiers)):
@@ -1680,92 +1628,14 @@ def _export_model_anim_fast_steps(context, operator: bpy.types.Operator, arma: b
             transform_subtype = matches.groups()[1]
             if strip_translation and transform_subtype == 'location':
                 continue
-            if transform_subtype == 'location':
-                for index, frame in enumerate(range(first_blender_frame, last_blender_frame+1)):
-                    yield
-                    _ensure_export_bone(bone_name)
-                    if fcurve.array_index == 0:
-                        bone_name_to_location_values[bone_name][index].x = fcurve.evaluate(frame)
-                    elif fcurve.array_index == 1:
-                        bone_name_to_location_values[bone_name][index].y = fcurve.evaluate(frame)
-                    elif fcurve.array_index == 2:
-                        bone_name_to_location_values[bone_name][index].z = fcurve.evaluate(frame)
-            elif transform_subtype == 'rotation_quaternion':
-                bones_with_quat.add(bone_name)
-                for index, frame in enumerate(range(first_blender_frame, last_blender_frame+1)):
-                    yield
-                    _ensure_export_bone(bone_name)
-                    if fcurve.array_index == 0:
-                        bone_name_to_rotation_values[bone_name][index].w = fcurve.evaluate(frame)
-                    elif fcurve.array_index == 1:
-                        bone_name_to_rotation_values[bone_name][index].x = fcurve.evaluate(frame)
-                    elif fcurve.array_index == 2:
-                        bone_name_to_rotation_values[bone_name][index].y = fcurve.evaluate(frame)
-                    elif fcurve.array_index == 3:
-                        bone_name_to_rotation_values[bone_name][index].z = fcurve.evaluate(frame)
-            elif transform_subtype == 'rotation_euler':
-                bones_with_euler.add(bone_name)
-                for index, frame in enumerate(range(first_blender_frame, last_blender_frame+1)):
-                    yield
-                    _ensure_export_bone(bone_name)
-                    if fcurve.array_index == 0:
-                        bone_name_to_euler_values[bone_name][index].x = fcurve.evaluate(frame)
-                    elif fcurve.array_index == 1:
-                        bone_name_to_euler_values[bone_name][index].y = fcurve.evaluate(frame)
-                    elif fcurve.array_index == 2:
-                        bone_name_to_euler_values[bone_name][index].z = fcurve.evaluate(frame)
-            elif transform_subtype == 'scale':
-                for index, frame in enumerate(range(first_blender_frame, last_blender_frame+1)):
-                    yield
-                    _ensure_export_bone(bone_name)
-                    if fcurve.array_index == 0:
-                        bone_name_to_scale_values[bone_name][index].x = fcurve.evaluate(frame)
-                    elif fcurve.array_index == 1:
-                        bone_name_to_scale_values[bone_name][index].y = fcurve.evaluate(frame)
-                    elif fcurve.array_index == 2:
-                        bone_name_to_scale_values[bone_name][index].z = fcurve.evaluate(frame)
-            else:
+            if transform_subtype not in {'location', 'rotation_quaternion', 'rotation_euler', 'scale'}:
                 continue
-            animated_pose_bone = arma.pose.bones.get(bone_name)
-            if animated_pose_bone is not None:
-                animated_pose_bones.add(animated_pose_bone)
+            # One checkpoint per curve, not per component per frame.
+            values = _curve_samples(fcurve, frames, key_times)
+            channels.setdefault(bone_name, {})[transform_subtype, fcurve.array_index] = values
+            animated_pose_bones.add(arma.pose.bones[bone_name])
 
-        # Detect Negative Scale, Fix Zero Scale
         zero_scale_reported = False
-        for bone_name, scale_values_list in bone_name_to_scale_values.items():
-            yield
-            for index, frame in enumerate(range(first_blender_frame, last_blender_frame+1)):
-                yield
-                scale = scale_values_list[index]
-                negative_axis: set[str] = set()
-                if scale.x < 0.0:
-                    negative_axis.add('X')
-                if scale.y < 0.0:
-                    negative_axis.add('Y')
-                if scale.z < 0.0:
-                    negative_axis.add('Z')
-                if negative_axis:
-                    operator.report(type={'ERROR'}, message=f"Negative Scale Detected! Negative scale is not supported, and so the export was cancelled! The first instance was on bone {bone_name} on blender frame {frame} in the {negative_axis} axis.")
-                    raise ValueError('Animation contains unsupported negative scale')
-                zero_axis: set[str] = set()
-                # Use a larger clamping value to avoid numerical instability in matrix inversion
-                clamp_value = 0.001
-                # Use a tighter tolerance for detection to catch actual zeros
-                zero_tolerance = 0.00001
-                if scale.x <= zero_tolerance:
-                    zero_axis.add('X')
-                    scale.x = clamp_value
-                if scale.y <= zero_tolerance:
-                    zero_axis.add('Y')
-                    scale.y = clamp_value
-                if scale.z <= zero_tolerance:
-                    zero_axis.add('Z')
-                    scale.z = clamp_value
-                if zero_axis:
-                    if not zero_scale_reported:
-                        operator.report(type={'INFO'}, message=f"Clamped scale values of `0` to `{clamp_value}` for export. The first instance was on bone {bone_name} on blender frame {frame} in the {zero_axis} axis.")
-                        zero_scale_reported = True
-                        
         # Create SSBH Transform Group
         trans_group = ssbh_data_py.anim_data.GroupData(ssbh_data_py.anim_data.GroupType.Transform)
         ssbh_anim_data.groups.append(trans_group)
@@ -1803,72 +1673,60 @@ def _export_model_anim_fast_steps(context, operator: bpy.types.Operator, arma: b
         # Convenience dict for later node access
         node_name_to_node = {node.name:node for node in trans_group.nodes}
 
-        # Blender stores the 'matrix basis' values in the fcurves
-        # Smash stores a 'relative matrix', such that bone.parent.final_matrix @ bone.relative_matrix = bone.final_matrix
-        # Need to calculate the final_matrix of each bone at each frame, even the un-animated ones, so that the child bones can be properly calculated.
+        # Keep the same parent-relative conversion and rounding as the original
+        # exporter. Unanimated ancestors only need their rest transform.
         bone_to_world_matrix = {}
-        for bone in reordered_pose_bones:
-            yield
-            for index, _ in enumerate(range(first_blender_frame, last_blender_frame+1)):
-                yield
-                # Get the matrix basis from the stored values of this frame.
-                trans_basis_vec = bone_name_to_location_values[bone.name][index]
-                trans_basis_mat = Matrix.Translation([trans_basis_vec.x, trans_basis_vec.y, trans_basis_vec.z])
-                rot_basis_mat = _rotation_basis_matrix(
-                    bone,
-                    index,
-                    bone_name_to_rotation_values,
-                    bone_name_to_euler_values,
-                    bones_with_euler,
-                    bones_with_quat,
-                )
-                scale_basis_vec = bone_name_to_scale_values[bone.name][index]
-                scale_basis_mat = Matrix.Diagonal((scale_basis_vec.x, scale_basis_vec.y, scale_basis_vec.z, 1.0))
-                matrix_basis = Matrix(trans_basis_mat @ rot_basis_mat @ scale_basis_mat)
-
-                # Smash stores the full local transform. Blender fcurves store matrix_basis
-                # (the delta from rest). Root bones must go back through the same Y-up
-                # conversion import uses, including rest, or Trans identity re-imports as
-                # ~63° on Y.
-                parent_world = bone_to_world_matrix.get(bone.parent) if bone.parent else None
-                is_smash_root = parent_world is None
-                if is_smash_root:
-                    blender_pose = bone.bone.matrix_local @ matrix_basis
+        for bone_index, bone in enumerate(reordered_pose_bones):
+            yield 0.75 + 0.2 * bone_index / len(reordered_pose_bones)
+            parent_world = bone_to_world_matrix.get(bone.parent)
+            rest = bone.bone.matrix_local
+            if parent_world is not None:
+                rest = parent_world @ (bone.parent.bone.matrix_local.inverted() @ rest)
+            node = node_name_to_node.get(bone.name)
+            if node is None:
+                bone_to_world_matrix[bone] = rest
+                continue
+            transforms = sampled.get(bone.name)
+            if transforms is None:
+                transforms = _curve_transforms(channels[bone.name], bone.rotation_mode, len(frames))
+            values = node.tracks[0].values
+            previous = None
+            parent_inverse = parent_world.inverted() if parent_world is not None else None
+            for index, (location, rotation, scale) in enumerate(transforms):
+                if index and index % 256 == 0:
+                    yield
+                if min(scale) <= 0.00001:
+                    frame = first_blender_frame + index
+                    negative = {axis for axis, v in zip('XYZ', scale) if v < 0}
+                    if negative:
+                        operator.report({'ERROR'}, f"Negative Scale Detected! Bone {bone.name}, frame {frame}, axes {negative}")
+                        raise ValueError('Animation contains unsupported negative scale')
+                    if not zero_scale_reported:
+                        operator.report({'INFO'}, f"Clamped scale values of `0` to `0.001` for export on bone {bone.name} at frame {frame}.")
+                        zero_scale_reported = True
+                    scale = tuple(0.001 if v <= 0.00001 else v for v in scale)
+                if isinstance(rotation, Quaternion):
+                    if rotation.magnitude > 1e-8:
+                        rotation.normalize()
+                    else:
+                        rotation = Quaternion()
+                if strip_translation:
+                    location = (0.0, 0.0, 0.0)
+                basis = Matrix.Translation(location) @ rotation.to_matrix().to_4x4() @ Matrix.Diagonal((*scale, 1.0))
+                blender_pose = rest @ basis
+                if parent_inverse is None:
+                    smash_rel_matrix = get_smash_root_matrix(blender_pose)
                 else:
-                    blender_pose = parent_world @ bone_to_rel_matrix_local[bone] @ matrix_basis
-                bone_to_world_matrix[bone] = blender_pose
-
-                # Now if theres a matching node, we can update the values for that node.
-                node = node_name_to_node.get(bone.name)
-                if node is not None:
-                    try:
-                        if is_smash_root:
-                            smash_rel_matrix = get_smash_root_matrix(blender_pose)
-                        else:
-                            smash_rel_matrix = get_smash_transform(
-                                parent_world.inverted() @ blender_pose
-                            )
-                        t,q,s = smash_rel_matrix.decompose()
-                        transform = ssbh_data_py.anim_data.Transform(
-                            [s.x, s.y, s.z],
-                            [q.x, q.y, q.z, q.w],
-                            [0.0, 0.0, 0.0] if strip_translation else [t.x, t.y, t.z]
-                        )
-                        node.tracks[0].values.append(transform)
-                        # Check for quaternion interpolation issues
-                        if index > 0:
-                            prev = node.tracks[0].values[index-1].rotation
-                            curr = node.tracks[0].values[index].rotation
-                            if _ssbh_quaternion(prev).dot(_ssbh_quaternion(curr)) < 0:
-                                node.tracks[0].values[index].rotation = [-c for c in curr]
-                    except ValueError as e:
-                        # Matrix is not invertible - this can happen with zero/very small scales
-                        frame_number = frame if 'frame' in locals() else first_blender_frame + index
-                        parent_info = f" (parent: {bone.parent.name})" if bone.parent else ""
-                        operator.report(type={'ERROR'}, message=f"Failed to export {bone.name}{parent_info}: Matrix is not invertible at frame {frame_number}. This usually happens when a bone or its parent has zero scale on all axes. Please fix the animation data.")
-                        raise ValueError('Animation contains a non-invertible bone matrix') from e
-        # Pre-Saving Optimizations
-        transform_group_fix_floating_point_inaccuracies(trans_group)
+                    smash_rel_matrix = get_smash_transform(parent_inverse @ blender_pose)
+                t, q, s = smash_rel_matrix.decompose()
+                if previous is not None and previous.dot(q) < 0:
+                    q.negate()
+                previous = q
+                values.append(ssbh_data_py.anim_data.Transform(
+                    [s.x, s.y, s.z], [q.x, q.y, q.z, q.w],
+                    [0.0, 0.0, 0.0] if strip_translation else [t.x, t.y, t.z]))
+            bone_to_world_matrix[bone] = blender_pose
+            _snap_transform_values(values)
         # Vanilla anims sort the nodes alphabetically. 
         # Without this, certain anims will behave incorrectly, such as the Trans bone motion not working in-game.
         trans_group.nodes.sort(key=lambda node: node.name)
@@ -2073,7 +1931,7 @@ def _export_camera_anim_steps(context, operator, camera: bpy.types.Object, filep
     )
     scene = context.scene
     for index, frame in enumerate(range(first_blender_frame, last_blender_frame + 1)):
-        yield
+        yield index / (last_blender_frame - first_blender_frame + 1)
         scene.frame_set(frame)
         if camera.data.type == 'PERSP':
             render = scene.render

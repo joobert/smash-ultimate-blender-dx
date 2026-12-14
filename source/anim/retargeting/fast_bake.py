@@ -404,12 +404,12 @@ class _RigSamplePlan:
     """Precomputed rest-pose constants and bone metadata reused across all clips."""
 
     __slots__ = (
-        'names', 'n_bones', 'modes', 'all_modes', 'in_order', 'parent_idx',
+        'names', 'n_bones', 'modes', 'in_order', 'parent_idx',
         'rest_inv', 'rest_rel_inv', 'rest_rel_np', 'fast_ok', 'has_parent',
         'active_indices', 'active_fast_roots', 'active_fast_children',
         'active_fast_child_parents', 'active_fast_uniq_parents',
         'active_fast_parent_inv_map', 'active_fast_all', 'active_slow',
-        'quat_indices', 'aa_indices', 'aa_identity', 'obj_mode',
+        'quat_indices', 'aa_indices', 'aa_identity',
         'use_foreach_matrix',
     )
 
@@ -419,8 +419,6 @@ class _RigSamplePlan:
         pose_bones = dest.pose.bones
         data_bones = dest.data.bones
         self.modes = [pose_bones[n].rotation_mode for n in self.names]
-        self.obj_mode = dest.rotation_mode
-        self.all_modes = self.modes + [self.obj_mode]
         self.in_order = (
             len(pose_bones) == self.n_bones
             and all(pb.name == n for pb, n in zip(pose_bones, self.names))
@@ -475,7 +473,7 @@ class _RigSamplePlan:
             active_set = set()
             for bi, n in enumerate(self.names):
                 pb = pose_bones[n]
-                if not self.fast_ok[bi] or n.endswith('_RET') or len(pb.constraints) > 0:
+                if self.parent_idx[bi] < 0 or not self.fast_ok[bi] or n.endswith('_RET') or len(pb.constraints) > 0:
                     active_set.add(bi)
                 for con in pb.constraints:
                     ctype = getattr(con, 'type', '')
@@ -510,8 +508,8 @@ class _RigSamplePlan:
         )
         self.active_slow = [bi for bi in self.active_indices if not self.fast_ok[bi]]
 
-        self.quat_indices = [i for i, m in enumerate(self.all_modes) if m == 'QUATERNION']
-        self.aa_indices = [i for i, m in enumerate(self.all_modes) if m == 'AXIS_ANGLE']
+        self.quat_indices = [i for i, m in enumerate(self.modes) if m == 'QUATERNION']
+        self.aa_indices = [i for i, m in enumerate(self.modes) if m == 'AXIS_ANGLE']
         axis, angle = Quaternion().to_axis_angle()
         self.aa_identity = (float(angle), float(axis.x), float(axis.y), float(axis.z))
         # PoseBones.foreach_get('matrix', ...) is a single C memcpy in Blender 4.x/5.x
@@ -552,9 +550,9 @@ def _sample_steps(
     """Sample LOCAL basis from the evaluated hierarchy into compact float32 arrays.
 
     Returns ``(frames_f32, modes, locs, rots, scales)`` where:
-    - ``locs`` has shape ``(n_bones + 1, n_frames, 3)``
-    - ``rots`` has shape ``(n_bones + 1, n_frames, 4)`` (3 cols used for Euler)
-    - ``scales`` has shape ``(n_bones + 1, n_frames, 3)``
+    - ``locs`` has shape ``(n_bones, n_frames, 3)``
+    - ``rots`` has shape ``(n_bones, n_frames, 4)`` (3 cols used for Euler)
+    - ``scales`` has shape ``(n_bones, n_frames, 3)``
     """
     assign_action(source.animation_data, None)
     if source != dest:
@@ -574,10 +572,9 @@ def _sample_steps(
     frames_f32 = np.arange(start, end + 1, dtype=np.float32)
 
     n_bones = plan.n_bones
-    n_total = n_bones + 1
-    locs = np.zeros((n_total, n_frames, 3), dtype=np.float32)
-    rots = np.zeros((n_total, n_frames, 4), dtype=np.float32)
-    scales = np.ones((n_total, n_frames, 3), dtype=np.float32)
+    locs = np.zeros((n_bones, n_frames, 3), dtype=np.float32)
+    rots = np.zeros((n_bones, n_frames, 4), dtype=np.float32)
+    scales = np.ones((n_bones, n_frames, 3), dtype=np.float32)
     if plan.quat_indices:
         rots[plan.quat_indices, :, 0] = 1.0
     if plan.aa_indices:
@@ -590,7 +587,16 @@ def _sample_steps(
     modes = plan.modes
     in_order = plan.in_order
     has_parent = plan.has_parent
-    obj_mode = plan.obj_mode
+    # Keep the armature at its original placement. Move the evaluated pose into
+    # that space once, so Trans and independent roots (e.g. IK targets) follow
+    # object motion without applying it again to ordinary child channels.
+    placement_inv = Matrix(dest_basis).inverted_safe()
+
+    def pose_offset(evaluated):
+        local = (evaluated.matrix_parent_inverse.inverted_safe() @ evaluated.matrix_local
+                 if has_parent else evaluated.matrix_world)
+        return placement_inv @ local
+
     frame_set = eval_scene.frame_set
 
     needs_override = (eval_scene != bpy.context.scene or eval_view_layer != bpy.context.view_layer)
@@ -617,7 +623,7 @@ def _sample_steps(
         raw_all = np.empty((n_frames, n_bones, 16), dtype=np.float32)
         active_slow = plan.active_slow
         slow_mats = [[None] * n_frames for _ in active_slow] if active_slow else None
-        obj_mats = [None] * n_frames
+        offsets = np.empty((n_frames, 4, 4), dtype=np.float64)
 
         with closing(frame_batches()) as frames:
             for fi, frame in frames:
@@ -628,21 +634,19 @@ def _sample_steps(
                 evaluated = dest.evaluated_get(get_depsgraph())
                 ev_bones = evaluated.pose.bones
                 ev_bones.foreach_get('matrix', raw_all[fi].ravel())
+                offset = pose_offset(evaluated)
+                offsets[fi] = offset
                 if active_slow:
                     for si, bi in enumerate(active_slow):
                         bone = ev_bones[bi]
                         kwargs = {}
                         if bone.parent is not None:
                             kwargs = dict(
-                                parent_matrix=bone.parent.matrix,
+                                parent_matrix=offset @ bone.parent.matrix,
                                 parent_matrix_local=bone.parent.bone.matrix_local,
                             )
                         slow_mats[si][fi] = bone.bone.convert_local_to_pose(
-                            bone.matrix, bone.bone.matrix_local, invert=True, **kwargs)
-                obj_mats[fi] = (
-                    evaluated.matrix_parent_inverse.inverted_safe() @ evaluated.matrix_local
-                    if has_parent else evaluated.matrix_world.copy()
-                )
+                            offset @ bone.matrix, bone.bone.matrix_local, invert=True, **kwargs)
 
         # Blender's PoseBones.foreach_get('matrix', ...) writes column-major 4x4
         # floats; transpose the last two axes into standard row-major mathutils order.
@@ -658,7 +662,9 @@ def _sample_steps(
             fast_roots = plan.active_fast_roots
             if len(fast_roots):
                 root_slots = np.array([slot_of[int(bi)] for bi in fast_roots], dtype=np.intp)
-                basis_fast[:, root_slots] = plan.rest_rel_np[None, fast_roots] @ M[:, fast_roots]
+                basis_fast[:, root_slots] = (
+                    plan.rest_rel_np[None, fast_roots] @ offsets[:, None] @ M[:, fast_roots]
+                )
             fast_children = plan.active_fast_children
             if len(fast_children):
                 child_slots = np.array([slot_of[int(bi)] for bi in fast_children], dtype=np.intp)
@@ -726,11 +732,7 @@ def _sample_steps(
                 rots[bi, :, :sr.shape[1]] = sr
                 scales[bi] = ss
 
-        ol, orot, oscl = _decompose_sequence(obj_mats, obj_mode)
-        locs[n_bones] = ol
-        rots[n_bones, :, :orot.shape[1]] = orot
-        scales[n_bones] = oscl
-        return frames_f32, plan.all_modes, locs, rots, scales
+        return frames_f32, plan.modes, locs, rots, scales
 
     # Fallback path when bone order doesn't match or no fast bones exist.
     parent_idx = plan.parent_idx
@@ -738,7 +740,7 @@ def _sample_steps(
     rest_rel_inv = plan.rest_rel_inv
     fast_ok = plan.fast_ok
     active_indices = plan.active_indices
-    prev_euler = [None] * n_total
+    prev_euler = [None] * n_bones
     read_all = len(active_indices) == n_bones
     if not read_all:
         read_set = set(active_indices)
@@ -768,6 +770,9 @@ def _sample_steps(
                     for idx in read_indices:
                         raw[idx] = ev_bones[names[idx]].matrix
 
+            offset = pose_offset(evaluated)
+            for bi in range(n_bones) if read_all else read_indices:
+                raw[bi] = offset @ raw[bi]
             raw_inv = [None] * n_bones
             for bi in active_indices:
                 pi = parent_idx[bi]
@@ -779,7 +784,7 @@ def _sample_steps(
                         kwargs = {}
                         if bone.parent is not None:
                             kwargs = dict(
-                                parent_matrix=bone.parent.matrix,
+                                parent_matrix=offset @ bone.parent.matrix,
                                 parent_matrix_local=bone.parent.bone.matrix_local,
                             )
                         mat = bone.bone.convert_local_to_pose(
@@ -826,36 +831,6 @@ def _sample_steps(
                     rots[bi, fi, 1] = eu.y
                     rots[bi, fi, 2] = eu.z
 
-            omat = (
-                evaluated.matrix_parent_inverse.inverted_safe() @ evaluated.matrix_local
-                if has_parent else evaluated.matrix_world
-            )
-            loc, quat, scl = omat.decompose()
-            locs[n_bones, fi, 0] = loc.x
-            locs[n_bones, fi, 1] = loc.y
-            locs[n_bones, fi, 2] = loc.z
-            scales[n_bones, fi, 0] = scl.x
-            scales[n_bones, fi, 1] = scl.y
-            scales[n_bones, fi, 2] = scl.z
-            if obj_mode == 'QUATERNION':
-                rots[n_bones, fi, 0] = quat.w
-                rots[n_bones, fi, 1] = quat.x
-                rots[n_bones, fi, 2] = quat.y
-                rots[n_bones, fi, 3] = quat.z
-            elif obj_mode == 'AXIS_ANGLE':
-                axis, angle = quat.to_axis_angle()
-                rots[n_bones, fi, 0] = angle
-                rots[n_bones, fi, 1] = axis.x
-                rots[n_bones, fi, 2] = axis.y
-                rots[n_bones, fi, 3] = axis.z
-            else:
-                prev = prev_euler[n_bones]
-                eu = quat.to_euler(obj_mode, prev) if prev is not None else quat.to_euler(obj_mode)
-                prev_euler[n_bones] = eu
-                rots[n_bones, fi, 0] = eu.x
-                rots[n_bones, fi, 1] = eu.y
-                rots[n_bones, fi, 2] = eu.z
-
     if n_frames > 1 and plan.quat_indices:
         q = rots[plan.quat_indices]
         dots = np.einsum('qfi,qfi->qf', q[:, :-1], q[:, 1:])
@@ -863,7 +838,7 @@ def _sample_steps(
         q[:, 1:] *= flips[:, :, None]
         rots[plan.quat_indices] = q
 
-    return frames_f32, plan.all_modes, locs, rots, scales
+    return frames_f32, plan.modes, locs, rots, scales
 
 
 def _unpack_packed_result(frames, modes, locs, rots, scales):
@@ -915,29 +890,24 @@ def _build_bone_write_specs(dest, names):
     for name in names:
         prefix = dest.pose.bones[name].path_from_id() + '.'
         specs.append((name, prefix + 'location', prefix, prefix + 'scale'))
-    specs.append(('Object Transforms', 'location', '', 'scale'))
     return specs
 
 
-def _action_keyed_channels(action) -> tuple[set[str], bool]:
-    """Return ``(keyed_bone_names, has_object_transform_keys)`` for ``action``."""
+def _action_keyed_bones(action) -> set[str]:
+    """Source pose bones with transform animation."""
     from ..fcurve_compat import get_all_action_fcurves
 
     bones: set[str] = set()
-    obj_keyed = False
     if action is None:
-        return bones, obj_keyed
+        return bones
     for fc in get_all_action_fcurves(action, id_type='OBJECT'):
         if not (len(fc.keyframe_points) or len(fc.sampled_points) or len(fc.modifiers)):
             continue
         path = fc.data_path or ''
-        if path in _TRANSFORM_PROPS:
-            obj_keyed = True
-            continue
         match = _BONE_PATH_RE.match(path)
         if match is not None and match.group(2) in _TRANSFORM_PROPS:
             bones.add(match.group(1).replace('\\"', '"').replace('\\\\', '\\'))
-    return bones, obj_keyed
+    return bones
 
 
 def _build_dest_source_bone_map(source, dest) -> dict[str, set[str]]:
@@ -1002,7 +972,7 @@ def _channel_is_rest(mode: str, loc, rot, scale, tol: float = _REST_CHANNEL_EPS)
 
 
 def _write_action(dest, name, names, result, fake_user, interpolation, write_specs=None,
-                  keyed_bones=None, keep_object_transforms=False, live_helpers=()):
+                  keyed_bones=None, live_helpers=()):
     frames, modes, channels = result
     action = bpy.data.actions.new(name)
     try:
@@ -1011,18 +981,10 @@ def _write_action(dest, name, names, result, fake_user, interpolation, write_spe
         if write_specs is None:
             write_specs = _build_bone_write_specs(dest, names)
 
-        n_bones = len(names)
+        selected = list(zip(write_specs, modes, channels))
         if keyed_bones is not None:
-            selected = []
-            for idx, (spec, mode, ch) in enumerate(zip(write_specs, modes, channels)):
-                if idx < n_bones:
-                    keep = (names[idx] in keyed_bones) or not _channel_is_rest(mode, *ch)
-                else:
-                    keep = keep_object_transforms or not _channel_is_rest(mode, *ch)
-                if keep:
-                    selected.append((spec, mode, ch))
-        else:
-            selected = list(zip(write_specs, modes, channels))
+            selected = [(spec, mode, ch) for spec, mode, ch in selected
+                        if spec[0] in keyed_bones or not _channel_is_rest(mode, *ch)]
 
         if live_helpers:
             # The solver must evaluate from the control keys, not a second
@@ -1316,15 +1278,15 @@ def bake_visual_steps(context, source, dest, actions, fake_user_new=True,
         dest_source_map = _build_dest_source_bone_map(source, dest)
         action_keyed_meta = []
         for act in actions:
-            src_bones, src_obj_keyed = _action_keyed_channels(act)
+            src_bones = _action_keyed_bones(act)
             dest_keyed = {
                 dest_name for dest_name, drivers in dest_source_map.items()
                 if drivers & src_bones
             }
-            action_keyed_meta.append((dest_keyed, src_obj_keyed))
+            action_keyed_meta.append(dest_keyed)
     else:
         # Complete clips: every bone is written, rest keys included.
-        action_keyed_meta = [(None, False)] * len(actions)
+        action_keyed_meta = [None] * len(actions)
     original_names = [action.name for action in actions]
     original_fake = [action.use_fake_user for action in actions]
     slots = [getattr(source.animation_data, 'action_slot_handle', None)
@@ -1364,12 +1326,10 @@ def bake_visual_steps(context, source, dest, actions, fake_user_new=True,
                         if badge.cancel_requested:
                             break
                         continue
-                    dest_keyed, src_obj_keyed = action_keyed_meta[index]
                     baked[index] = _write_action(
                         dest, original_names[index], names, result,
                         fake_user_new, interp_name, write_specs=write_specs,
-                        keyed_bones=dest_keyed,
-                        keep_object_transforms=src_obj_keyed,
+                        keyed_bones=action_keyed_meta[index],
                         live_helpers=live_helpers,
                     )
                     badge.update(max(badge.done, len(baked)), original_names[index])
@@ -1419,10 +1379,6 @@ def bake_visual_steps(context, source, dest, actions, fake_user_new=True,
                         continue
                     constraint.mute = True
             dest.animation_data.use_nla = False
-            dest.delta_location = (0, 0, 0)
-            dest.delta_rotation_euler = (0, 0, 0)
-            dest.delta_rotation_quaternion = (1, 0, 0, 0)
-            dest.delta_scale = (1, 1, 1)
             for driver in dest.animation_data.drivers:
                 if keep_ik_bones and driver.data_path.startswith('pose.bones["BL_SUB_IK_'):
                     continue

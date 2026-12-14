@@ -71,6 +71,72 @@ def _show_badge() -> bool:
     return getattr(prefs, 'show_progress_badge', True)
 
 
+def finish_steps(steps):
+    """Run a batch to completion for scripts and background Blender."""
+    while True:
+        try:
+            next(steps)
+        except StopIteration as done:
+            return done.value
+
+
+class BatchOperator:
+    """Run short slices on Blender's main thread. Only yield outside context overrides."""
+
+    def execute(self, context):
+        steps = self.batch_steps(context)
+        if bpy.app.background or not self.options.is_invoke or context.window is None:
+            return finish_steps(steps)
+        if _stack:
+            self.report({'WARNING'}, 'Wait for the current operation to finish')
+            return {'CANCELLED'}
+        self._batch_steps = steps
+        self._batch_timer = context.window_manager.event_timer_add(0.015, window=context.window)
+        context.window_manager.modal_handler_add(self)
+        return {'RUNNING_MODAL'}
+
+    def modal(self, context, event):
+        if event.type == 'ESC':
+            if _stack and _stack[0].cancellable:
+                _stack[0].request_cancel()
+            else:
+                self.cancel(context)
+                return {'CANCELLED'}
+        elif event.type == 'MOUSEMOVE' and _stack:
+            _stack[0].follow_mouse(event)
+        elif event.type == 'TIMER':
+            deadline = time.perf_counter() + 0.035
+            try:
+                while time.perf_counter() < deadline:
+                    checkpoint = next(self._batch_steps)
+                    if checkpoint is SHOW_PROGRESS:
+                        break
+                    # A fractional checkpoint describes the current item only.
+                    if type(checkpoint) is float and _stack:
+                        step = _stack[0]
+                        step.done = int(step.done) + min(0.999, checkpoint)
+                if _stack:
+                    _Root.refresh()
+            except StopIteration as done:
+                self.cancel(context)
+                return done.value or {'FINISHED'}
+            except Exception as error:
+                self.cancel(context)
+                self.report({'ERROR'}, str(error))
+                return {'CANCELLED'}
+        return {'RUNNING_MODAL'}
+
+    def cancel(self, context):
+        if getattr(self, '_batch_timer', None) is not None:
+            context.window_manager.event_timer_remove(self._batch_timer)
+            self._batch_timer = None
+            self._batch_steps.close()
+
+
+# Allow the first progress display to paint before expensive setup.
+SHOW_PROGRESS = object()
+
+
 class Progress:
     """One step of work. ``total=None`` means the caller reports fractions.
 
@@ -131,6 +197,12 @@ class Progress:
 
     def set_fraction(self, fraction, item=None):
         self.update(float(fraction) * (self.total or 1), item)
+
+    def before_item(self, index, item):
+        """Paint the initial label, then stop only between complete items."""
+        self.update(index, item)
+        yield SHOW_PROGRESS if index == 0 else None
+        return not self.cancel_requested
 
     @property
     def fraction(self) -> float:
