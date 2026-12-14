@@ -14,11 +14,12 @@ import traceback
 import bpy
 
 from ... import source
-from ..model.tools import armature_rolls
+from ..model.tools import armature_rolls, rest_pose
 from . import blender_property_extensions
 
 classes = [
     armature_rolls.SUB_OT_set_armature_rolls,
+    rest_pose.SUB_OT_apply_pose_as_rest_pose,
     armature_rolls.SUB_OT_set_unmatched_rolls,
     armature_rolls.SUB_OT_clear_unmatched_rolls,
     source.model.import_model.SUB_PT_import_model,
