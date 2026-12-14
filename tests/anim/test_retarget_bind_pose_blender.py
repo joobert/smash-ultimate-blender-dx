@@ -86,8 +86,10 @@ assert 'invoke' in pose_match.SUB_OT_retarget_match_rest_pose.__dict__
 assert retarget.next_step(bpy.context, driver, receiver)[2][0] == 'sub.retarget_line_up'
 assert bpy.ops.sub.retarget_accept_alignment() == {'FINISHED'}
 
-# Before binding, the opened Next card stacks Match above Bind.
+# Confirming the mapping reveals Match above Bind without binding yet.
 scene.sub_retarget_guided_open = True
+assert retarget.next_step(bpy.context, driver, receiver)[2][0] == 'sub.retarget_verify_mapping'
+assert bpy.ops.sub.retarget_verify_mapping() == {'FINISHED'}
 log.clear()
 retarget.draw_next_step(Recorder(), bpy.context, driver, receiver)
 card_ops = [e[1][0] for e in log if e[0] == 'operator']

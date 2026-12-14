@@ -7,7 +7,7 @@ that stay at rest get no curves).
 """
 from __future__ import annotations
 
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
@@ -523,7 +523,20 @@ class _RigSamplePlan:
         )
 
 
-def _sample_action_packed(
+def run_bake_steps(steps):
+    """Drain the same bake synchronously for scripts, workers and background Blender."""
+    while True:
+        try:
+            next(steps)
+        except StopIteration as done:
+            return done.value
+
+
+def _sample_action_packed(*args, **kwargs):
+    return run_bake_steps(_sample_steps(*args, **kwargs))
+
+
+def _sample_steps(
     eval_scene,
     eval_view_layer,
     get_depsgraph,
@@ -534,6 +547,7 @@ def _sample_action_packed(
     source_basis,
     dest_basis,
     slot_handle=None,
+    interactive=False,
 ):
     """Sample LOCAL basis from the evaluated hierarchy into compact float32 arrays.
 
@@ -580,10 +594,24 @@ def _sample_action_packed(
     frame_set = eval_scene.frame_set
 
     needs_override = (eval_scene != bpy.context.scene or eval_view_layer != bpy.context.view_layer)
-    override_cm = (
-        bpy.context.temp_override(scene=eval_scene, view_layer=eval_view_layer)
-        if needs_override else nullcontext()
-    )
+    def scene_override():
+        return (bpy.context.temp_override(scene=eval_scene, view_layer=eval_view_layer)
+                if needs_override else nullcontext())
+
+    # Never suspend with a temporary scene active: UI redraws can crash Blender.
+    def frame_batches():
+        deadline = time.perf_counter() + 0.04
+        frames = enumerate(frames_int)
+        while True:
+            with scene_override():
+                for fi, frame in frames:
+                    yield fi, frame
+                    if interactive and fi + 1 < n_frames and time.perf_counter() >= deadline:
+                        break
+                else:
+                    return
+            yield fi, None
+            deadline = time.perf_counter() + 0.04
 
     if plan.use_foreach_matrix:
         raw_all = np.empty((n_frames, n_bones, 16), dtype=np.float32)
@@ -591,8 +619,11 @@ def _sample_action_packed(
         slow_mats = [[None] * n_frames for _ in active_slow] if active_slow else None
         obj_mats = [None] * n_frames
 
-        with override_cm:
-            for fi, frame in enumerate(frames_int):
+        with closing(frame_batches()) as frames:
+            for fi, frame in frames:
+                if frame is None:
+                    yield None, (fi + 1) / n_frames
+                    continue
                 frame_set(frame)
                 evaluated = dest.evaluated_get(get_depsgraph())
                 ev_bones = evaluated.pose.bones
@@ -717,8 +748,11 @@ def _sample_action_packed(
                 read_set.add(pi)
         read_indices = sorted(read_set)
 
-    with override_cm:
-        for fi, frame in enumerate(frames_int):
+    with closing(frame_batches()) as frames:
+        for fi, frame in frames:
+            if frame is None:
+                yield None, (fi + 1) / n_frames
+                continue
             frame_set(frame)
             evaluated = dest.evaluated_get(get_depsgraph())
             ev_bones = evaluated.pose.bones
@@ -968,7 +1002,7 @@ def _channel_is_rest(mode: str, loc, rot, scale, tol: float = _REST_CHANNEL_EPS)
 
 
 def _write_action(dest, name, names, result, fake_user, interpolation, write_specs=None,
-                  keyed_bones=None, keep_object_transforms=False):
+                  keyed_bones=None, keep_object_transforms=False, live_helpers=()):
     frames, modes, channels = result
     action = bpy.data.actions.new(name)
     try:
@@ -989,6 +1023,11 @@ def _write_action(dest, name, names, result, fake_user, interpolation, write_spe
                     selected.append((spec, mode, ch))
         else:
             selected = list(zip(write_specs, modes, channels))
+
+        if live_helpers:
+            # The solver must evaluate from the control keys, not a second
+            # set of keys copied from its own evaluated output.
+            selected = [entry for entry in selected if entry[0][0] not in live_helpers]
 
         if _write_channel is not _DEFAULT_WRITE_CHANNEL:
             # Preserve monkeypatch hook used by rollback tests.
@@ -1077,7 +1116,22 @@ def _open_worker_output(path):
     return path.open('rb')
 
 
-def _parallel_samples(context, source, dest, actions, names, bases, slots, progress, cancelled=lambda: False):
+def _worker_ik_properties():
+    """Mirror the registered driver inputs without loading UI callbacks in workers."""
+    if not hasattr(bpy, 'types'):
+        return {}
+    return {
+        owner.__name__: {
+            prop.identifier: (prop.type, prop.default)
+            for prop in owner.bl_rna.properties
+            if prop.identifier.startswith(('sub_use_ik', 'sub_ik_'))
+            and prop.type in {'FLOAT', 'BOOLEAN'} and not prop.is_array
+        }
+        for owner in (bpy.types.Armature, bpy.types.Bone)
+    }
+
+
+def _parallel_samples(context, source, dest, actions, names, bases, slots, progress, cancelled=lambda: False, interactive=False):
     """Yield sampled arrays; subprocesses each own an independent dependency graph.
 
     Returning early (on ``cancelled``) terminates the workers; clips they had
@@ -1097,11 +1151,13 @@ def _parallel_samples(context, source, dest, actions, names, bases, slots, progr
                 filepath=str(snapshot), copy=True, check_existing=False, compress=False)
         except TypeError:
             bpy.ops.wm.save_as_mainfile(filepath=str(snapshot), copy=True, check_existing=False)
+        ik_properties = _worker_ik_properties()
         jobs = []
         try:
             for index in range(workers):
                 indices = list(range(index, len(actions), workers))
-                manifest = dict(source=source.name, dest=dest.name, bones=names,
+                manifest = dict(source=source.name, dest=dest.name, bones=names, interactive=interactive,
+                                snapshot=str(snapshot), ik_properties=ik_properties,
                                 bases=bases, scene=context.scene.name,
                                 view_layer=context.view_layer.name,
                                 actions=[dict(index=i, name=actions[i].name, slot=slots[i]) for i in indices])
@@ -1110,7 +1166,7 @@ def _parallel_samples(context, source, dest, actions, names, bases, slots, progr
                 log = open(directory / f'worker-{index}.log', 'w', encoding='utf-8')
                 command = [bpy.app.binary_path, '--background', '--threads',
                            str(max(1, cpu_count // workers)),
-                           '--factory-startup', str(snapshot), '--python-exit-code', '1', '--python', str(worker),
+                           '--factory-startup', '--python-exit-code', '1', '--python', str(worker),
                            '--', str(config)]
                 try:
                     process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT,
@@ -1120,6 +1176,7 @@ def _parallel_samples(context, source, dest, actions, names, bases, slots, progr
                     raise
                 jobs.append((process, log))
             pending = set(range(len(actions)))
+            partial = {}
             while pending:
                 if cancelled():
                     return
@@ -1155,8 +1212,9 @@ def _parallel_samples(context, source, dest, actions, names, bases, slots, progr
                             result = (frames, modes, channels)
                     produced_any = True
                     pending.remove(index)
+                    partial.pop(index, None)
                     yield index, result
-                    progress((len(actions) - len(pending)) / len(actions))
+                    progress((len(actions) - len(pending) + sum(partial.values())) / len(actions))
                 if pending and all_exited:
                     details = []
                     for process, log in jobs:
@@ -1168,9 +1226,23 @@ def _parallel_samples(context, source, dest, actions, names, bases, slots, progr
                                        + '\n'.join(details))
                 if pending and not produced_any:
                     # Keeps the badge current while the workers run.
-                    progress((len(actions) - len(pending)) / len(actions))
-                    time.sleep(0.01)
+                    if interactive:
+                        for worker_index in range(workers):
+                            path = directory / f'job-{worker_index}.progress'
+                            try:
+                                index_text, fraction_text = path.read_text(encoding='ascii').split()
+                                index, fraction = int(index_text), float(fraction_text)
+                            except (OSError, ValueError):
+                                continue  # A worker may still be writing this update.
+                            if index in pending and 0 < fraction < 1:
+                                partial[index] = max(partial.get(index, 0), fraction)
+                        yield None, sum(partial.values())
+                    else:
+                        progress((len(actions) - len(pending)) / len(actions))
+                        time.sleep(0.01)
             for process, _ in jobs:
+                while interactive and process.poll() is None:
+                    yield None, None
                 if process.wait() != 0:
                     raise RuntimeError('Blender bake worker failed during shutdown')
         finally:
@@ -1193,22 +1265,35 @@ def _should_use_workers(actions, parallel: bool) -> bool:
     return False
 
 
-def _live_samples(context, source, dest, actions, names, bases, slots):
+def _live_samples(context, source, dest, actions, names, bases, slots, interactive=False):
     """Yield sampled arrays in-process using a shared plan and lightweight eval scene."""
     plan = _RigSamplePlan(source, dest, names)
     with _evaluation_scene(context, source, dest) as (eval_scene, eval_vl, get_dg):
         for i, action in enumerate(actions):
-            packed = _sample_action_packed(
+            packed = yield from _sample_steps(
                 eval_scene, eval_vl, get_dg, source, dest, action, plan,
-                bases[0], bases[1], slots[i],
+                bases[0], bases[1], slots[i], interactive=interactive,
             )
             yield i, _unpack_packed_result(*packed)
 
 
-def bake_visual_actions(context, source, dest, actions, fake_user_new=True,
+def is_rig_ik_constraint(armature, owner, constraint):
+    """Keep the rig's solver and outputs, never the links to the motion source."""
+    if owner == armature or getattr(constraint, 'target', None) != armature:
+        return False
+    return (owner.name.startswith('BL_SUB_IK_') or constraint.name.startswith('SUB IK ')
+            or constraint.type in {'IK', 'SPLINE_IK'}
+            or getattr(constraint, 'subtarget', '').startswith('BL_SUB_IK_'))
+
+
+def bake_visual_actions(*args, **kwargs):
+    return run_bake_steps(bake_visual_steps(*args, **kwargs))
+
+
+def bake_visual_steps(context, source, dest, actions, fake_user_new=True,
                         clear_users_old=True, bone_names=None, interp_name='LINEAR',
                         parallel=True, log_label='Bake Visual', use_retarget_clean=True,
-                        skip_unkeyed=False):
+                        skip_unkeyed=False, interactive=False, keep_ik_bones=False):
     """Both UI bake modes share this transactional, complete visual bake."""
     del use_retarget_clean, bone_names
     actions = list(dict.fromkeys(actions))
@@ -1216,6 +1301,7 @@ def bake_visual_actions(context, source, dest, actions, fake_user_new=True,
         return []
     # Full hierarchy, including helpers: any bone may influence a user constraint.
     names = [bone.name for bone in dest.pose.bones]
+    live_helpers = {name for name in names if keep_ik_bones and name.startswith('BL_SUB_IK_')}
     if not names:
         raise RuntimeError('Destination armature has no pose bones')
     for obj in {source, dest}:
@@ -1248,7 +1334,7 @@ def bake_visual_actions(context, source, dest, actions, fake_user_new=True,
     success = False
     cancelled = False
     from ...core.progress import Progress
-    badge = Progress(context, total=len(actions), label=log_label, cancellable=True)
+    badge = Progress(context, total=len(actions), label=log_label, cancellable=True, modal=interactive)
     badge.__enter__()
     try:
         with _suspend_addon_handlers():
@@ -1257,22 +1343,38 @@ def bake_visual_actions(context, source, dest, actions, fake_user_new=True,
             for action, name in zip(actions, original_names):
                 action.name = name + '_old'
                 action.use_fake_user = True
+            if interactive:
+                badge.update(0, 'Starting workers' if use_workers else original_names[0])
+                yield badge
+                if badge.cancel_requested:
+                    return []
             progress = badge.set_fraction
             if use_workers:
                 samples = _parallel_samples(context, source, dest, actions, names, bases, slots, progress,
-                                            lambda: badge.cancel_requested)
+                                            lambda: badge.cancel_requested, interactive=interactive)
             else:
-                samples = _live_samples(context, source, dest, actions, names, bases, slots)
+                samples = _live_samples(context, source, dest, actions, names, bases, slots, interactive=interactive)
             try:
                 for index, result in samples:
+                    if index is None:
+                        if result is not None:
+                            item = 'Sampling actions' if use_workers else original_names[len(baked)]
+                            badge.update(len(baked) + result, item)
+                        yield badge
+                        if badge.cancel_requested:
+                            break
+                        continue
                     dest_keyed, src_obj_keyed = action_keyed_meta[index]
                     baked[index] = _write_action(
                         dest, original_names[index], names, result,
                         fake_user_new, interp_name, write_specs=write_specs,
                         keyed_bones=dest_keyed,
                         keep_object_transforms=src_obj_keyed,
+                        live_helpers=live_helpers,
                     )
-                    progress(len(baked) / len(actions))
+                    badge.update(max(badge.done, len(baked)), original_names[index])
+                    if interactive:
+                        yield badge
                     # Esc keeps every clip already baked and stops before the next.
                     if badge.cancel_requested:
                         break
@@ -1313,6 +1415,8 @@ def bake_visual_actions(context, source, dest, actions, fake_user_new=True,
             # them, but never apply them a second time over the baked keys.
             for owner in [dest, *dest.pose.bones]:
                 for constraint in owner.constraints:
+                    if keep_ik_bones and is_rig_ik_constraint(dest, owner, constraint):
+                        continue
                     constraint.mute = True
             dest.animation_data.use_nla = False
             dest.delta_location = (0, 0, 0)
@@ -1320,6 +1424,8 @@ def bake_visual_actions(context, source, dest, actions, fake_user_new=True,
             dest.delta_rotation_quaternion = (1, 0, 0, 0)
             dest.delta_scale = (1, 1, 1)
             for driver in dest.animation_data.drivers:
+                if keep_ik_bones and driver.data_path.startswith('pose.bones["BL_SUB_IK_'):
+                    continue
                 if driver.data_path.rsplit('.', 1)[-1] in {
                     'location', 'rotation_euler', 'rotation_quaternion',
                     'rotation_axis_angle', 'scale', 'delta_location',
@@ -1339,7 +1445,7 @@ def bake_visible_actions(context, source_armature, dest_armature, actions_to_bak
                          skip_unkeyed=False):
     pairs = bake_visual_actions(context, source_armature, dest_armature, actions_to_bake,
                                 fake_user_new=fake_user_new, clear_users_old=clear_users_old,
-                                log_label='Bake Visible', skip_unkeyed=skip_unkeyed)
+                                log_label='Bake Visible', skip_unkeyed=skip_unkeyed, keep_ik_bones=keep_ik_bones)
     return len(pairs)
 
 

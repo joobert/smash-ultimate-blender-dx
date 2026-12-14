@@ -7,6 +7,7 @@ import bpy
 from bpy.props import BoolProperty, CollectionProperty, EnumProperty, IntProperty, StringProperty
 
 from . import ai_upscale
+from ....core.progress import Progress
 from .default_textures import generated_default_texture_name_value
 
 
@@ -106,15 +107,12 @@ class SUB_OP_install_ai_upscaler(bpy.types.Operator):
         return not ai_upscale.installed()
 
     def execute(self, context):
-        wm = context.window_manager
-        wm.progress_begin(0, 100)
         try:
-            ai_upscale.install(lambda fraction: wm.progress_update(int(fraction * 100)))
+            with Progress(context, label='Installing AI upscaler', cursor_badge=False) as progress:
+                ai_upscale.install(progress.set_fraction)
         except Exception as error:
             self.report({'ERROR'}, f"Could not install the AI upscaler: {error}")
             return {'CANCELLED'}
-        finally:
-            wm.progress_end()
         self.report({'INFO'}, f"AI upscaler installed to {ai_upscale.runtime_dir()}")
         return {'FINISHED'}
 
@@ -242,10 +240,8 @@ class SUB_OP_optimize_textures(bpy.types.Operator):
             seen.add(image.as_pointer())
             if item.target() != tuple(image.size):
                 work.append((item, image))
-        wm = context.window_manager
         changed = ai_count = 0
-        wm.progress_begin(0, max(1, len(work)))
-        try:
+        with Progress(context, total=len(work), label='Resizing textures', cursor_badge=False) as progress:
             for index, (item, image) in enumerate(work):
                 try:
                     if item.mode == 'UP':
@@ -258,9 +254,7 @@ class SUB_OP_optimize_textures(bpy.types.Operator):
                     image.pack()
                 except Exception as error:
                     self.report({'WARNING'}, f"{image.name}: {error}")
-                wm.progress_update(index + 1)
-        finally:
-            wm.progress_end()
+                progress.update(index + 1)
         if not changed:
             self.report({'WARNING'}, "No textures were resized")
             return {'CANCELLED'}

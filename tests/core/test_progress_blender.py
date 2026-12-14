@@ -12,6 +12,26 @@ from types import SimpleNamespace
 progress = importlib.import_module(MODULE + '.source.core.progress')
 Progress = progress.Progress
 
+# The bottom bar follows the outer operation even when the mouse badge is off.
+bars, hints = [], []
+row = SimpleNamespace(progress=lambda **kwargs: bars.append(kwargs))
+header = SimpleNamespace(layout=SimpleNamespace(row=lambda **kwargs: row,
+                                               label=lambda **kwargs: hints.append(kwargs['text'])))
+window = SimpleNamespace(as_pointer=lambda: -1)
+status_context = SimpleNamespace(window=window, region=SimpleNamespace(tag_redraw=lambda: None))
+for modal in (False, True):
+    with Progress(total=2, label='Batch', modal=modal, cursor_badge=False, cancellable=modal) as batch:
+        progress._Root.status_window = window
+        with Progress(label='Inner') as inner:
+            inner.set_fraction(0.5)
+            progress._draw_status_progress(header, status_context)
+            assert bars[-1] == dict(factor=0.25, type='BAR', text='Batch   25%   1 / 2')
+            assert hints == (['Esc to stop'] if modal else [])
+    assert progress._Root.status_window is None
+    progress._draw_status_progress(header, status_context)
+assert len(bars) == 2
+progress._clear_status_regions()
+
 # Count and percentage for a flat batch.
 with Progress(total=40, label='Exporting') as batch:
     batch.update(11, 'a00wait1')

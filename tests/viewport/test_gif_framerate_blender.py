@@ -111,7 +111,6 @@ class DummyEncoder:
 class DummyOp:
     gif_fps = '60'
     report = lambda self, *_a, **_kw: None
-    _gif_status = capture.SUB_OP_gif_or_photo._gif_status
     _gif_progress = capture.SUB_OP_gif_or_photo._gif_progress
     _stop_gif_timer = capture.SUB_OP_gif_or_photo._stop_gif_timer
     _restore_after_gif = capture.SUB_OP_gif_or_photo._restore_after_gif

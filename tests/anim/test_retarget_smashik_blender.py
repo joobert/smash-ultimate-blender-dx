@@ -66,6 +66,31 @@ assert settings.left_leg.upleg == settings.right_leg.upleg == ''
 for name in ('ShoulderL', 'ShoulderR', 'LegL', 'LegR'):
     assert not any(getattr(c, 'target', None) == source for c in obj.pose.bones[name].constraints), name
 assert scene.expykit_src_preset == scene.expykit_trg_preset == '--Current--'
+
+
+def check_arm_controls():
+    for side in 'LR':
+        def bound_types(name):
+            return {c.type for c in obj.pose.bones[name].constraints
+                    if getattr(c, 'target', None) == source and c.subtarget == name + '_RET'}
+        pole = bound_types('ArmIK' + side)
+        assert 'COPY_LOCATION' in pole and 'COPY_ROTATION' not in pole, pole
+        assert 'COPY_ROTATION' in bound_types('HandIK' + side)
+
+
+check_arm_controls()
+for side in 'LR':
+    pole = obj.pose.bones['ArmIK' + side]
+    old = pole.constraints.new('COPY_ROTATION')
+    old.target, old.subtarget = source, pole.name + '_RET'
+    custom = pole.constraints.new('COPY_ROTATION')
+    custom.target, custom.subtarget = source, 'Hip'
+assert bpy.ops.object.ultimate_bind_armatures() == {'FINISHED'}
+check_arm_controls()
+for side in 'LR':
+    assert any(c.type == 'COPY_ROTATION' and c.subtarget == 'Hip'
+               for c in obj.pose.bones['ArmIK' + side].constraints)
+
 # Registration must not overwrite a customized installed preset.
 import importlib
 handler = importlib.reload(retarget.preset_handler)
@@ -95,3 +120,31 @@ assert obj.pose.bones['ShoulderR'].constraints.get('User rotation') is not None
 assert settings.left_arm.arm == settings.right_arm.arm == ''
 assert settings.left_leg.upleg == settings.right_leg.upleg == ''
 print('RETARGET_IK_EXCLUDED_REBIND_OK')
+
+# Start on the motion source. The bake must select the receiver and leave its
+# internal solver editable, while removing the temporary retarget links.
+source.hide_set(False)
+bpy.ops.object.mode_set(mode='OBJECT')
+bpy.ops.object.select_all(action='DESELECT')
+source.select_set(True)
+bpy.context.view_layer.objects.active = source
+source.pose.bones['HandIKL'].keyframe_insert('location', frame=1)
+source.pose.bones['HandIKL'].location.z = 0.2
+source.pose.bones['HandIKL'].keyframe_insert('location', frame=2)
+assert bpy.ops.armature.ultimate_bake_actions(keep_ik_bones=True) == {'FINISHED'}
+assert bpy.context.object == obj and not source.select_get()
+for side in 'LR':
+    for name in ('Arm', 'Hand', 'Knee', 'Foot'):
+        blend = obj.pose.bones[name + side].constraints['SUB IK Blend']
+        assert not blend.mute and blend.target == obj
+    for name in ('Hand', 'Foot'):
+        solve = obj.pose.bones['BL_SUB_IK_' + name + side].constraints['SUB IK Solve']
+        assert not solve.mute and solve.target == obj
+        assert not any(getattr(c, 'target', None) == source
+                       for c in obj.pose.bones[name + 'IK' + side].constraints)
+fc = importlib.import_module(MODULE + '.source.anim.fcurve_compat')
+paths = [curve.data_path for curve in fc.get_all_action_fcurves(obj.animation_data.action)]
+assert 'pose.bones["HandIKL"].location' in paths
+assert not any('BL_SUB_IK_' in path for path in paths)
+assert not any(driver.mute for driver in obj.animation_data.drivers if 'BL_SUB_IK_' in driver.data_path)
+print('RETARGET_KEEP_IK_BAKE_OK')

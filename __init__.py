@@ -159,6 +159,9 @@ def _register_impl():
     from .source.core import drag_drop
     _register_step(drag_drop.register, drag_drop.unregister)
 
+    from .source.core import progress
+    _register_step(progress.register, progress.unregister)
+
     # Blender 5.0 dropped its Collada importer; this puts .dae back on File > Import.
     from .source.model import collada_import
     _register_step(collada_import.register, collada_import.unregister)

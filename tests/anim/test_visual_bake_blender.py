@@ -125,6 +125,42 @@ check('CONSTRAINED')
 check(False, bone_parent=True)
 
 
+def check_worker_ik_parent():
+    """A finger constrained in world space needs the same wrist in the worker."""
+    from unittest.mock import patch
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    source, dest = rig('Source'), rig('Destination')
+    action = clip(source, 'Grip')
+    source.pose.bones['helper_RET'].rotation_mode = 'XYZ'
+    source.pose.bones['helper_RET'].rotation_euler.x = 0.45
+    wrist = dest.pose.bones['root'].constraints.new('COPY_ROTATION')
+    wrist.target, wrist.subtarget = source, 'root'
+    finger = dest.pose.bones['child'].constraints.new('COPY_ROTATION')
+    finger.target, finger.subtarget = source, 'helper_RET'
+    bpy.types.Armature.sub_use_ik_arms = bpy.props.FloatProperty(default=0.0)
+    try:
+        dest.data.sub_use_ik_arms = 1.0
+        driver = wrist.driver_add('influence').driver
+        driver.type = 'AVERAGE'
+        target = driver.variables.new().targets[0]
+        target.id_type, target.id = 'ARMATURE', dest.data
+        target.data_path = 'sub_use_ik_arms'
+        reference = expected(source, dest, action)
+        with patch.object(baker, '_should_use_workers', return_value=True):
+            pairs = baker.bake_visual_actions(bpy.context, source, dest, [action], keep_ik_bones=True)
+        baker.load_baked_action(dest, pairs[0][1])
+        for frame, matrices in enumerate(reference, 1):
+            bpy.context.scene.frame_set(frame)
+            for bone, matrix in zip(dest.pose.bones, matrices):
+                actual = dest.matrix_world @ bone.matrix
+                assert max(abs(a - b) for r, s in zip(actual, matrix) for a, b in zip(r, s)) < 2e-5, bone.name
+    finally:
+        del bpy.types.Armature.sub_use_ik_arms
+
+
+check_worker_ik_parent()
+
+
 def check_same_armature_and_rollback():
     bpy.ops.wm.read_factory_settings(use_empty=True)
     source = rig('Own Actions')
@@ -209,6 +245,37 @@ def check_live_samples_no_temp_scene_override_leak():
 
 
 check_live_samples_no_temp_scene_override_leak()
+
+
+def check_interactive_bake():
+    from unittest.mock import patch
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    source, dest = rig('Source'), rig('Destination')
+    extra = bpy.data.objects.new('Extra', None)
+    bpy.context.collection.objects.link(extra)
+    action = clip(source, 'Interactive')
+    scene = bpy.context.scene
+    frame = scene.frame_current
+    # Force a timer break after each sampled frame, even on a fast machine.
+    with patch.object(baker.time, 'perf_counter', side_effect=iter(range(1000))):
+        for cancel in (True, False):
+            steps = baker.bake_visual_steps(bpy.context, source, dest, [action], interactive=True)
+            badge = next(steps)
+            assert next(steps) is badge and 0 < badge.fraction < 1
+            assert bpy.context.scene == scene
+            if cancel:
+                badge.request_cancel()
+            pairs = baker.run_bake_steps(steps)
+            assert scene.frame_current == frame
+            assert not bpy.data.scenes.get('__ultimate_bake_eval')
+            if cancel:
+                assert not pairs and action.name == 'Interactive'
+                assert source.animation_data.action == action
+            else:
+                assert len(pairs) == 1 and pairs[0][1].name == 'Interactive'
+
+
+check_interactive_bake()
 
 
 def check_unkeyed_bones_skipped_in_retarget_bake():
