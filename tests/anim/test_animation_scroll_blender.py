@@ -259,6 +259,33 @@ assert scene.frame_end == 30, f"Switching armatures should not change frame_end,
 bpy.context.view_layer.objects.active = arm
 
 
+# Start with no selection and keep the same modal alive across rig switches.
+bpy.ops.object.select_all(action='DESELECT')
+bpy.context.view_layer.objects.active = None
+assert bpy.ops.sub.animation_scroll_modal.poll()
+operator = scroll.SUB_OP_animation_scroll_modal
+targets = []
+stub = SimpleNamespace(
+    _hovered_action_selector_area=lambda *_: SimpleNamespace(tag_redraw=lambda: None),
+    cycle_animation=lambda ctx, up: targets.append(ctx.active_object),
+)
+stub._watch_action_dropdown = lambda ctx, ev: operator._watch_action_dropdown(stub, ctx, ev)
+startup = SimpleNamespace(window_manager=SimpleNamespace(modal_handler_add=lambda op: None))
+assert operator.execute(stub, startup) == {'RUNNING_MODAL'}
+wheel = SimpleNamespace(type='WHEELDOWNMOUSE', value='PRESS')
+assert operator.modal(stub, bpy.context, wheel) == {'PASS_THROUGH'}
+for rig in (arm, arm2):
+    bpy.context.view_layer.objects.active = rig
+    rig.select_set(True)
+    assert operator.modal(stub, bpy.context, wheel) == {'RUNNING_MODAL'}
+    assert scroll._last_action_armature == rig
+    stub._dropdown_armed = True
+    rig.select_set(False)
+    assert operator.modal(stub, bpy.context, wheel) == {'PASS_THROUGH'}
+    assert not stub._dropdown_armed and operator._running
+assert targets == [arm, arm2]
+operator.cancel(stub, bpy.context)
+
 # --- 5. Speed benchmark with 120 baked actions -----------------------------
 many_bones = [f'Bone_{i:02d}' for i in range(40)]
 bench_arm = make_rig('BenchRig', many_bones)

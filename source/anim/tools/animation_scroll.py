@@ -305,13 +305,26 @@ class SUB_OP_animation_scroll_modal(Operator):
 
     @classmethod
     def poll(cls, context):
-        armature = getattr(context, 'active_object', None)
-        return armature is not None and armature.type == 'ARMATURE'
+        return context.window is not None and not cls._running
 
     def modal(self, context, event):
+        global _last_action, _last_action_armature
         if SUB_OP_animation_scroll_modal._should_auto_stop:
             SUB_OP_animation_scroll_modal._should_auto_stop = False
             return self.cancel(context)
+
+        # Blender can retain a deselected object as active. Let normal wheel
+        # events through until an armature is actually selected.
+        armature = context.active_object
+        if not (armature and armature.type == 'ARMATURE' and armature.select_get()):
+            armature = None
+        if armature != _last_action_armature:
+            self._last_action_box_hit = None
+            self._dropdown_armed = False
+            _last_action_armature = armature
+            _last_action = current_armature_action(armature) if armature else None
+        if armature is None:
+            return {'PASS_THROUGH'}
 
         self._watch_action_dropdown(context, event)
 
@@ -384,9 +397,7 @@ class SUB_OP_animation_scroll_modal(Operator):
 
     def execute(self, context):
         global _last_action, _last_action_armature
-        armature = getattr(context, 'active_object', None)
-        _last_action_armature = armature if (armature is not None and armature.type == 'ARMATURE') else None
-        _last_action = current_armature_action(_last_action_armature) if _last_action_armature else None
+        _last_action_armature = _last_action = None
         self._last_action_box_hit = None
         self._dropdown_armed = False
         SUB_OP_animation_scroll_modal._should_auto_stop = False
@@ -588,7 +599,7 @@ def draw_animation_scroll_button(self, context):
 class SUB_OP_toggle_animation_scroll_modal(Operator):
     bl_idname = 'sub.toggle_animation_scroll_modal'
     bl_label = 'Toggle Animation Scroll Modal'
-    bl_description = 'Start or stop the animation scroll modal operator'
+    bl_description = 'Toggle wheel scrolling over the Action selector. Follows the selected armature'
     bl_options = {'INTERNAL'}
 
     def execute(self, context):
@@ -598,9 +609,6 @@ class SUB_OP_toggle_animation_scroll_modal(Operator):
             _tag_dopesheet_areas_redraw(context)
             self.report({'INFO'}, 'Animation scroll stopped.')
         else:
-            if not bpy.ops.sub.animation_scroll_modal.poll():
-                self.report({'WARNING'}, 'Select an armature to start Animation Scroll.')
-                return {'CANCELLED'}
             bpy.ops.sub.animation_scroll_modal('INVOKE_DEFAULT')
             _tag_dopesheet_areas_redraw(context)
             self.report({'INFO'}, 'Animation scroll started.')
