@@ -151,6 +151,24 @@ with patch.object(vp, '_viewport_enabled', return_value=True), \
     assert view_space.show_object_viewport_mesh is False
     vp._save_pre(None)
     assert view_space.show_object_viewport_mesh is True
+    # Blender's floor needs the posed mesh depth even with no selected meshes.
+    view_space.shading.type = 'RENDERED'
+    overlay = view_space.overlay
+    overlay.show_overlays = True
+    overlay.show_floor = True
+    assert vp._fast_playback_engage(bpy.context)
+    assert body_mod.show_viewport and view_space.show_object_viewport_mesh
+    assert smash_driver.mute and overlay.show_floor
+    overlay.show_overlays = False
+    assert vp._fast_playback_engage(bpy.context)
+    assert not body_mod.show_viewport and not view_space.show_object_viewport_mesh
+    overlay.show_overlays = True
+    assert vp._fast_playback_engage(bpy.context)
+    assert body_mod.show_viewport and view_space.show_object_viewport_mesh
+    assert smash_driver.mute and overlay.show_floor
+    vp._on_playback_post()
+    assert not smash_driver.mute and body_mod.show_viewport
+    assert view_space.show_object_viewport_mesh and overlay.show_floor
     non_smash.hide_viewport = False
 
 for obj in (follower, body, selected_mesh, extra_mod_mesh, constrained_mesh, non_smash, arm):
