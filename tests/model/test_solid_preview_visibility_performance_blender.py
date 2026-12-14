@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 fixture = Path(__file__).with_name('test_solid_material_preview_blender.py')
 exec(compile(fixture.read_text().split('links = [')[0], str(fixture), 'exec'))
+bpy.context.scene.sub_smash_solid = True
 scene = bpy.context.scene
 other = obj.copy()
 other.data = mesh.copy()

@@ -159,14 +159,17 @@ def _resolve_eye_bool(arma, bone_name, fallback):
     return fallback if value is None else value
 
 
+def is_eye_material(mat):
+    return mat is not None and bool(re.match(r'^Eye[LR](?:$|[_.]|D)', mat.name))
+
+
 def eye_meshes(arma):
-    from ...model.export_model import trim_name
     found = []
     for child in arma.children_recursive:
         if child.type != 'MESH' or not child.material_slots:
             continue
         mat = child.material_slots[0].material
-        if mat is not None and re.match(r'^Eye[LR](?:$|[_.]|D)', trim_name(mat.name)):
+        if is_eye_material(mat):
             found.append(child)
     return found
 
@@ -1137,11 +1140,13 @@ _live_sync_running = False
 _shader_preview_engaged = False
 
 
-def _iter_view3d_shading():
+def _iter_view3d_shading(scene=None):
     wm = bpy.context.window_manager
     if wm is None:
         return
     for window in wm.windows:
+        if scene is not None and window.scene != scene:
+            continue
         screen = window.screen
         if screen is None:
             continue
@@ -1157,7 +1162,8 @@ def _iter_view3d_shading():
 
 
 def _solid_texture_viewport_open():
-    for shading in _iter_view3d_shading():
+    scene = getattr(bpy.context, 'scene', None)
+    for shading in _iter_view3d_shading(scene):
         if shading.type == 'SOLID' and getattr(shading, 'color_type', None) == 'TEXTURE':
             return True
     return False
@@ -1803,6 +1809,8 @@ def _ensure_uv_warp(mesh_obj, arma, side):
 
 
 def _ensure_eye_uv_warps(arma):
+    if not _solid_texture_viewport_open():
+        return False
     ssp = getattr(getattr(bpy.context, 'scene', None), 'sub_scene_properties', None)
     _configure_eye_uv_helpers(arma, ssp)
     any_ok = False
@@ -1810,7 +1818,7 @@ def _ensure_eye_uv_warps(arma):
     for mesh_obj in eye_meshes(arma):
         mat = mesh_obj.material_slots[0].material if mesh_obj.material_slots else None
         from ...model.material import solid_preview
-        if _solid_texture_viewport_open() and solid_preview.update_eye(mesh_obj, arma):
+        if solid_preview.update_eye(mesh_obj, arma):
             any_ok = True
             continue
         side = trim_name(mat.name) if mat else ''

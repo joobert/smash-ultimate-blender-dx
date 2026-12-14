@@ -2,6 +2,7 @@
 from pathlib import Path
 fixture=Path(__file__).with_name('test_solid_material_preview_blender.py')
 exec(compile(fixture.read_text().split('links = [')[0],str(fixture),'exec'))
+bpy.context.scene.sub_smash_solid = True
 from types import SimpleNamespace
 scene=bpy.context.scene
 original_open=eye._solid_texture_viewport_open

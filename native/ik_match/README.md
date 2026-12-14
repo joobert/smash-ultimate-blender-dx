@@ -10,6 +10,12 @@ It provides fast detached linear-algebra and expression-projection routines
 finger and custom component matching, with automatic NumPy fallbacks
 (`SUB_NATIVE_COMPONENTS=0` disables the native backend).
 
+Solid Texture previews also use this library's optional `sub_solid_overlay_v1`
+export to sample and blend animated overlays from float32 arrays. Blender keeps
+ownership of image reads and uploads. Older builds use the NumPy path. Run
+`tests/model/test_solid_preview_motion_blender.py` in background Blender to
+compare the native pixels with NumPy and time first and repeated playback.
+
 The crate also retains its standalone two-bone IK solver kernel and CLI from
 before limb IK moved to direct analytic calibration in `source/rig/ik/ik_channels.py`.
 

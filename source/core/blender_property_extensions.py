@@ -803,7 +803,7 @@ class SubSceneProperties(PropertyGroup):
     eye_look_live_preview: BoolProperty(
         name="Live Preview",
         description=(
-            "Show eye look in Solid Texture and Material Preview. Does not run in "
+            "Show eye look in Solid (Texture or Smash) and Material Preview. Does not run in "
             "Rendered shading (that would restart EEVEE/Cycles sampling). Works with "
             "BL_EyeLook and imported EyeL/EyeR CustomVector31 anims. Bake still has "
             "to run to create the keyframes export reads"

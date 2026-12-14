@@ -2990,7 +2990,7 @@ class SUB_OP_create_animation_rig(Operator):
     eye_look_live_preview: bpy.props.BoolProperty(
         name="Live Preview",
         description=(
-            "Start Solid Texture and Material eye look preview. "
+            "Start eye look preview in Solid (Texture or Smash) and Material Preview. "
             "On by default. Bake still has to run to create the keyframes export reads"
         ),
         default=True,
