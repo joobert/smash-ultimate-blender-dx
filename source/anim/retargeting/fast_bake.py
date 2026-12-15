@@ -1302,8 +1302,9 @@ def is_rig_ik_constraint(armature, owner, constraint):
         return True
     if getattr(constraint, 'target', None) != armature:
         return False
-    if (constraint.type == 'COPY_ROTATION' and owner.name.startswith(('Foot', 'Hand'))
-            and constraint.subtarget == owner.name[:4] + 'IK' + owner.name[4:]):
+    # Bulk IK accepts arbitrary FK names. Its rotation outputs are identified
+    # by the control on this rig, not by the name of the constrained bone.
+    if constraint.type == 'COPY_ROTATION' and re.fullmatch(r'(?:Foot|Hand)IK[LR]\d*(?:\.\d{3})?', constraint.subtarget):
         return True
     return (owner.name.startswith('BL_SUB_IK_') or constraint.name.startswith('SUB IK ')
             or constraint.type in {'IK', 'SPLINE_IK'}

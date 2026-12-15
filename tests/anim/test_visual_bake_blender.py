@@ -394,6 +394,30 @@ check_mixed_motion(1)
 check_mixed_motion(3)
 
 
+def check_custom_ik_output():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    obj = rig('Custom')
+    source = rig('Other')
+    obj.data.bones['rest'].name = 'FootIKL'
+    source.data.bones['rest'].name = 'FootIKL'
+    obj.data.bones['child'].name = 'ankle.L'
+    ankle = obj.pose.bones['ankle.L']
+    output = ankle.constraints.new('COPY_ROTATION')
+    output.target, output.subtarget = obj, 'FootIKL'
+    link = ankle.constraints.new('COPY_ROTATION')
+    link.target, link.subtarget = source, 'FootIKL'
+    action = clip(obj, 'Custom IK', sparse=True)
+    baker.bake_visual_actions(bpy.context, obj, obj, [action], parallel=False, keep_ik_bones=True)
+    assert not output.mute and link.mute
+    before = ankle.matrix.to_quaternion()
+    obj.pose.bones['FootIKL'].rotation_quaternion = (0.8, 0.6, 0, 0)
+    bpy.context.view_layer.update()
+    assert before.rotation_difference(ankle.matrix.to_quaternion()).angle > 0.5
+
+
+check_custom_ik_output()
+
+
 def check_partial_cancel():
     bpy.ops.wm.read_factory_settings(use_empty=True)
     source, dest = rig('Source'), rig('Destination')
