@@ -122,11 +122,7 @@ def load_baked_action(armature, action):
     return True
 
 
-def _assign_driving_action(source, action, slot_handle=None):
-    source.animation_data_create()
-    source.animation_data.action = action
-    if action is None:
-        return
+def _driving_slot(source, action, slot_handle=None):
     slots = getattr(action, 'slots', ())
     slot = next((s for s in slots if s.handle == slot_handle), None)
     if slot is None:
@@ -143,6 +139,15 @@ def _assign_driving_action(source, action, slot_handle=None):
         candidates = populated or object_slots
         slot = next((s for s in candidates if slot_display_name(s) == source.name),
                     candidates[0] if candidates else None)
+    return slot
+
+
+def _assign_driving_action(source, action, slot_handle=None):
+    source.animation_data_create()
+    source.animation_data.action = action
+    if action is None:
+        return
+    slot = _driving_slot(source, action, slot_handle)
     if slot is not None:
         source.animation_data.action_slot = slot
     else:
@@ -540,14 +545,34 @@ _DELTA_DEFAULTS = {
 }
 
 
-def _object_channels(obj, *, static=False):
+def _placement_curves(obj, actions):
+    from ..fcurve_compat import get_all_action_fcurves, get_fcurves_for_assigned_slot
+
+    yield from obj.animation_data.drivers
+    yield from get_fcurves_for_assigned_slot(obj)
+    # A pose-only action leaves object channels at the last evaluated value
+    # of the previous clip. Use the same slots the sampler will actually bind.
+    for action in actions:
+        if action == obj.animation_data.action:
+            continue
+        slot = _driving_slot(obj, action)
+        if slot is None:
+            yield from get_all_action_fcurves(action, id_type='OBJECT')
+            continue
+        for layer in action.layers:
+            for strip in layer.strips:
+                bag = strip.channelbag(slot, ensure=False)
+                if bag is not None:
+                    yield from bag.fcurves
+
+
+def _object_channels(obj, *, static=False, actions=()):
     """Snapshot individual channels so a zero scale never loses the rotation."""
-    from ..fcurve_compat import get_fcurves_for_assigned_slot
     channels = {path: list(getattr(obj, path)) for path in (*_TRANSFORM_PROPS, *_DELTA_DEFAULTS)}
     if static:
         # Animated components belong to the clip, not the rig placement.
         # Leave unkeyed axes alone, including offsets on partially keyed rigs.
-        for curve in (*get_fcurves_for_assigned_slot(obj), *obj.animation_data.drivers):
+        for curve in _placement_curves(obj, actions):
             path, i = curve.data_path, curve.array_index
             if path in channels and not curve.mute and 0 <= i < len(channels[path]):
                 channels[path][i] = obj.bl_rna.properties[path].default_array[i]
@@ -1309,7 +1334,8 @@ def bake_visual_steps(context, source, dest, actions, fake_user_new=True,
     states = [(obj, obj.animation_data.action, getattr(obj.animation_data, 'action_slot', None),
                _object_channels(obj), [pb.matrix_basis.copy() for pb in obj.pose.bones]) for obj in objects]
     frame, subframe = context.scene.frame_current, context.scene.frame_subframe
-    bases = [_object_channels(obj, static=True) for obj in (source, dest)]
+    source_base = _object_channels(source, static=True, actions=actions)
+    bases = [source_base, source_base if source == dest else _object_channels(dest, static=True)]
     write_specs = _build_bone_write_specs(dest, names)
     if skip_unkeyed:
         dest_source_map = _build_dest_source_bone_map(source, dest)

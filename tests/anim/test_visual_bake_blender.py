@@ -369,6 +369,31 @@ check_object_motion(1)
 check_object_motion(2)
 
 
+def check_mixed_motion(previous_frame):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    obj = rig('Mixed')
+    obj.location.y = 8
+    idle = clip(obj, 'Idle')
+    move = clip(obj, 'Move')
+    for frame in (1, 3):
+        obj.location.x = frame * 2
+        obj.keyframe_insert('location', index=0, frame=frame)
+    bpy.context.scene.frame_set(previous_frame)
+    baker.assign_action(obj.animation_data, idle)
+    bpy.context.scene.frame_set(1)
+    pairs = baker.bake_visual_actions(bpy.context, obj, obj, [move, idle], parallel=False)
+    for (_, action), expected in zip(pairs, ((2, 4, 6), (0, 0, 0))):
+        baker.load_baked_action(obj, action)
+        for frame, x in enumerate(expected, 1):
+            bpy.context.scene.frame_set(frame)
+            assert tuple(obj.location) == (0, 8, 0), obj.location
+            assert abs(obj.pose.bones['root'].matrix.translation.x - x) < 1e-5
+
+
+check_mixed_motion(1)
+check_mixed_motion(3)
+
+
 def check_partial_cancel():
     bpy.ops.wm.read_factory_settings(use_empty=True)
     source, dest = rig('Source'), rig('Destination')
