@@ -27,7 +27,17 @@ assert eye._solid_texture_viewport_open()
 assert s.studio_light == 'Default' and preview.NODE not in skin.node_tree.nodes
 assert mat.node_tree.nodes.active.name == preview.NODE
 assert mesh.uv_layers.active.name == 'map1'
+# The eye is already in the Texture catalog. Switching must refresh it
+# immediately, even with no frame change or material edit.
+for name, value in [('CustomVector11', (1, .6, .3, 1)), ('CustomVector30', (.4, 1.5, 1, 1)),
+                    ('CustomVector47', (1, 0, 0, 0))]:
+    prop = mat.sub_matl_data.vectors.add()
+    prop.name = prop.param_id_name = name
+    prop.value = value
+preview._timer()
+assert preview._inputs[mat.as_pointer()][1][-1] is None
 choose(True)
+assert preview._inputs[mat.as_pointer()][1][-1] is not None
 assert skin.node_tree.nodes.active.name == preview.NODE
 assert body.data.uv_layers.active.name == 'map1'
 choose(False)
@@ -39,6 +49,8 @@ offset = mat.sub_matl_data.vectors['CustomVector31']
 for frame, x in ((1, 0), (2, .5)):
     offset.value = (1, 1, x, 0)
     offset.keyframe_insert('value', frame=frame)
+mat.name = 'Custom Pupil'
+preview._load(None)
 scene.frame_set(1)
 before = preview._pixels(mat.node_tree.nodes.active.image)
 scene.frame_set(2)
@@ -73,3 +85,14 @@ choose(True)
 preview._timer()
 assert s.studio_light == preview._STUDIO_LIGHT
 print('SOLID_STUDIO_LIGHT_OK')
+
+preset = Path(preview.__file__).with_name(preview._STUDIO_LIGHT)
+assert Path(bpy.context.preferences.studio_lights[preview._STUDIO_LIGHT].path) != preset
+preview.register()
+assert preview._original_color_picker is not preview._draw_color_picker
+assert preview._load in bpy.app.handlers.redo_post
+preview.unregister()
+preview.unregister()
+assert preset.is_file()
+assert not bpy.context.preferences.studio_lights.get(preview._STUDIO_LIGHT)
+preview.register()

@@ -32,6 +32,37 @@ for modal in (False, True):
 assert len(bars) == 2
 progress._clear_status_regions()
 
+# Closing a window invalidates its RNA handle before modal cleanup.
+from unittest.mock import Mock, patch
+progress._draw_status_progress(header, SimpleNamespace(window=None))
+with Progress(total=1, label='Closing') as closing:
+    progress._Root.status_window = SimpleNamespace(as_pointer=Mock(side_effect=ReferenceError))
+assert not progress.operation_in_progress() and progress._Root.status_window is None
+
+# Cancel before any work, then cancel after the first light set has loaded.
+stage = importlib.import_module(MODULE + '.source.stage.render_folder')
+with tempfile.TemporaryDirectory() as directory:
+    light = Path(directory) / 'light'
+    light.mkdir()
+    for i in range(2):
+        (light / f'light{i}.nuanmb').touch()
+    op = SimpleNamespace(directory=directory, report=Mock())
+    steps = stage.SUB_OP_import_stage_render_folder.batch_steps(op, bpy.context)
+    next(steps)
+    progress._stack[0].request_cancel()
+    assert progress.finish_steps(steps) == {'CANCELLED'}
+    collection = object()
+    with patch.object(stage.light_nuanmb, 'import_stage_light', return_value=(collection, 1, 1)), patch.object(
+            stage.light_nuanmb, 'set_active_light_set') as activate:
+        steps = stage._import_steps(bpy.context, directory)
+        for _ in range(len(stage.SHPC_ROLES) + 2):
+            next(steps)
+        progress._stack[0].request_cancel()
+        report = progress.finish_steps(steps)
+        assert report[-1] == ('light/light0.nuanmb', 'loaded')
+        activate.assert_called_once_with(bpy.context, collection)
+assert not progress.operation_in_progress()
+
 # Count and percentage for a flat batch.
 with Progress(total=40, label='Exporting') as batch:
     batch.update(11, 'a00wait1')

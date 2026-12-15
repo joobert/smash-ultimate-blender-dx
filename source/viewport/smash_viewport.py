@@ -124,7 +124,6 @@ _bone_selection_cache = {}
 _mod_show_saved = {}
 _in_mod_sync = False
 _fast_play_active = False
-_fast_play_grid_depth = False
 _fast_play_saved_mods = []
 _fast_play_saved_drivers = []
 _fast_play_saved_mesh_vis = {}
@@ -4643,23 +4642,6 @@ def _fast_playback_can_engage(context=None):
     return _all_views_pure_smash_rendered()
 
 
-def _grid_needs_mesh_depth():
-    """Blender's grid pass uses its own posed mesh depth, not the native blit."""
-    wm = getattr(bpy.context, "window_manager", None)
-    for window in getattr(wm, "windows", ()):
-        for area in getattr(window.screen, "areas", ()):
-            if area.type != "VIEW_3D":
-                continue
-            space = area.spaces.active
-            overlay = space.overlay
-            if space.shading.type != "RENDERED" or not overlay.show_overlays:
-                continue
-            if (overlay.show_floor or overlay.show_axis_x or overlay.show_axis_y or overlay.show_axis_z
-                    or (overlay.show_ortho_grid and space.region_3d.view_perspective == "ORTHO")):
-                return True
-    return False
-
-
 def _fast_play_restore_mesh_vis():
     if not _fast_play_saved_mesh_vis:
         return
@@ -4809,18 +4791,13 @@ def _heal_fast_play_marks():
 
 def _fast_playback_engage(context=None):
     """Pause duplicate Blender CPU skinning, unused EEVEE shader drivers, and unselected mesh overlay passes during playback."""
-    global _fast_play_active, _fast_play_grid_depth, _in_mod_sync
+    global _fast_play_active, _in_mod_sync
     context = context or bpy.context
     if not _fast_playback_can_engage(context):
         if _fast_play_active:
             _fast_playback_restore(context)
         return False
-    grid_depth = _grid_needs_mesh_depth()
-    if _fast_play_active and grid_depth != _fast_play_grid_depth:
-        _fast_playback_restore(context, update_view_layer=False)
     if _fast_play_active:
-        if grid_depth:
-            return True
         # If a paused mesh got selected mid-playback, re-enable its CPU deform and mesh overlay so its outline matches.
         re_enabled = False
         kept = []
@@ -4899,7 +4876,7 @@ def _fast_playback_engage(context=None):
                 if not _mesh_hidden(obj, view_layer, None):
                     any_uncovered_visible_mesh = True
                 continue
-            if grid_depth or is_selected or obj is active_obj or _id_key(obj) in referenced:
+            if is_selected or obj is active_obj or _id_key(obj) in referenced:
                 continue
             mods = getattr(obj, "modifiers", ()) or ()
             if any(getattr(m, "type", "") != "ARMATURE" and bool(getattr(m, "show_viewport", False)) for m in mods):
@@ -4928,9 +4905,8 @@ def _fast_playback_engage(context=None):
                         _fp_mark_add(tree, _FP_DRIVER_MARK, _fp_driver_key(fcurve))
                     except Exception:
                         pass
-        if not grid_depth and not any_selected_mesh and not any_uncovered_visible_mesh:
+        if not any_selected_mesh and not any_uncovered_visible_mesh:
             _fast_play_hide_mesh_vis()
-        _fast_play_grid_depth = grid_depth
         _fast_play_active = True
     finally:
         _in_mod_sync = False

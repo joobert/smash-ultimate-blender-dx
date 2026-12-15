@@ -753,7 +753,10 @@ class SUB_OP_batch_export_anim(BatchOperator, AnimationExport, Operator):
         if fcurves:
             for fcurve in fcurves:
                 if fcurve.keyframe_points:
-                    last_frame = max(last_frame, int(fcurve.keyframe_points[-1].co.x))
+                    for point in reversed(fcurve.keyframe_points):
+                        if math.isfinite(point.co.x):
+                            last_frame = max(last_frame, int(point.co.x))
+                            break
         return max(last_frame, 1)  # Ensure we always have at least 1 frame
     
     def export_steps(self, context):
@@ -1673,25 +1676,21 @@ def _export_model_anim_fast_steps(context, operator: bpy.types.Operator, arma: b
         # Convenience dict for later node access
         node_name_to_node = {node.name:node for node in trans_group.nodes}
 
-        # Keep the same parent-relative conversion and rounding as the original
-        # exporter. Unanimated ancestors only need their rest transform.
-        bone_to_world_matrix = {}
+        # Parent poses cancel in parent space. Avoid inverting the accumulated
+        # scale of an entire chain (which can underflow even after clamping).
         for bone_index, bone in enumerate(reordered_pose_bones):
             yield 0.75 + 0.2 * bone_index / len(reordered_pose_bones)
-            parent_world = bone_to_world_matrix.get(bone.parent)
-            rest = bone.bone.matrix_local
-            if parent_world is not None:
-                rest = parent_world @ (bone.parent.bone.matrix_local.inverted() @ rest)
             node = node_name_to_node.get(bone.name)
             if node is None:
-                bone_to_world_matrix[bone] = rest
                 continue
+            rest = bone.bone.matrix_local
+            if bone.parent:
+                rest = bone.parent.bone.matrix_local.inverted_safe() @ rest
             transforms = sampled.get(bone.name)
             if transforms is None:
                 transforms = _curve_transforms(channels[bone.name], bone.rotation_mode, len(frames))
             values = node.tracks[0].values
             previous = None
-            parent_inverse = parent_world.inverted() if parent_world is not None else None
             for index, (location, rotation, scale) in enumerate(transforms):
                 if index and index % 256 == 0:
                     yield
@@ -1714,10 +1713,10 @@ def _export_model_anim_fast_steps(context, operator: bpy.types.Operator, arma: b
                     location = (0.0, 0.0, 0.0)
                 basis = Matrix.Translation(location) @ rotation.to_matrix().to_4x4() @ Matrix.Diagonal((*scale, 1.0))
                 blender_pose = rest @ basis
-                if parent_inverse is None:
+                if bone.parent is None:
                     smash_rel_matrix = get_smash_root_matrix(blender_pose)
                 else:
-                    smash_rel_matrix = get_smash_transform(parent_inverse @ blender_pose)
+                    smash_rel_matrix = get_smash_transform(blender_pose)
                 t, q, s = smash_rel_matrix.decompose()
                 if previous is not None and previous.dot(q) < 0:
                     q.negate()
@@ -1725,7 +1724,6 @@ def _export_model_anim_fast_steps(context, operator: bpy.types.Operator, arma: b
                 values.append(ssbh_data_py.anim_data.Transform(
                     [s.x, s.y, s.z], [q.x, q.y, q.z, q.w],
                     [0.0, 0.0, 0.0] if strip_translation else [t.x, t.y, t.z]))
-            bone_to_world_matrix[bone] = blender_pose
             _snap_transform_values(values)
         # Vanilla anims sort the nodes alphabetically. 
         # Without this, certain anims will behave incorrectly, such as the Trans bone motion not working in-game.

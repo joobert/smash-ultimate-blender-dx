@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import importlib
 import tempfile
 import time
+from mathutils import Matrix
 
 # Reuse the isolated profile and actual add-on registration fixture.
 fixture = Path(__file__).resolve().parents[1] / 'core' / 'test_addon_registration_blender.py'
@@ -155,7 +156,9 @@ for sparse in (False, True):
     for frame in range(1, 4):
         bpy.context.scene.frame_set(frame)
         reference.append(rig.matrix_world @ root.matrix)
-    placement = rig.matrix_world.copy()
+    # Every object component is keyed. Export must include the full motion,
+    # independent of which animated frame happened to be selected.
+    placement = Matrix.Identity(4)
     pairs = baker.bake_visual_actions(bpy.context, rig, rig, [rig.animation_data.action],
                                       parallel=False, skip_unkeyed=sparse)
     paths = {fc.data_path for fc in curves.get_all_action_fcurves(pairs[0][1], id_type='OBJECT')}
@@ -173,6 +176,28 @@ for sparse in (False, True):
         anim = export.ssbh_data_py.anim_data.read_anim(str(output))
         values = next(n.tracks[0].values for g in anim.groups for n in g.nodes if n.name == 'Trans')
         assert len(values) == 3 and list(values[0].translation) != list(values[-1].translation)
+
+# Stacked clamped scales must not make child export depend on an
+# invertible world-space pose of the last frame.
+bpy.ops.object.armature_add(enter_editmode=True)
+chain = bpy.context.object
+parent = chain.data.edit_bones[0]
+for index in range(10):
+    child = chain.data.edit_bones.new(f'Joint{index}')
+    child.head = parent.tail
+    child.tail = child.head + parent.vector
+    child.parent = parent
+    parent = child
+bpy.ops.object.mode_set(mode='POSE')
+for bone in chain.pose.bones:
+    bone.scale = (0, 0, 0)
+    bone.keyframe_insert('scale', frame=1)
+bpy.ops.object.mode_set(mode='OBJECT')
+with tempfile.TemporaryDirectory() as folder:
+    path = Path(folder) / 'chain.nuanmb'
+    export.export_model_anim_fast(bpy.context, reporter, chain, str(path), True, False, False, 1, 1)
+    result = export.ssbh_data_py.anim_data.read_anim(str(path))
+    assert any(node.name == 'Joint9' for group in result.groups for node in group.nodes)
 
 # Single export stays synchronous even in a GUI context.
 class NoExportUI:

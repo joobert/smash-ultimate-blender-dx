@@ -79,7 +79,7 @@ def _import_steps(context, folder, modal=False):
         first = None
         for path in lights:
             if not (yield from progress.before_item(done, path.name)):
-                return report
+                break
             done += 1
             try:
                 collection, _count, _frames = light_nuanmb.import_stage_light(context, str(path), 1)
@@ -91,6 +91,8 @@ def _import_steps(context, folder, modal=False):
             report.append(("light/", "missing"))
         if first is not None:
             light_nuanmb.set_active_light_set(context, first)
+        if progress.cancel_requested:
+            return report
 
         if not (yield from progress.before_item(done, cube.name)):
             return report
@@ -236,6 +238,8 @@ class SUB_OP_import_stage_render_folder(BatchOperator, Operator, _FolderPicker):
         except Exception as error:
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}
+        if not report:
+            return {"CANCELLED"}
         text, problems = _summary(report)
         for problem in problems:
             self.report({"WARNING"}, problem)
@@ -254,6 +258,8 @@ class SUB_OP_export_stage_render_folder(BatchOperator, Operator, _FolderPicker):
             report = yield from _export_steps(context, self.directory, getattr(self, '_batch_timer', None) is not None)
         except Exception as error:
             self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        if not report:
             return {"CANCELLED"}
         written = sum(1 for _name, status in report if status == "written")
         self.report({"INFO"}, f"{written} written, {len(report) - written} copied. " + _summary(report)[0])

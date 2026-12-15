@@ -536,13 +536,13 @@ class SUB_OP_bulk_ik_bake_all(BatchOperator, bpy.types.Operator):
             return {"CANCELLED"}
 
         finally:
+            badge.__exit__(None, None, None)
             assign_action(data.animation_data, data_action)
             if data_slot is not None and data_action is not None:
                 data.animation_data.action_slot = data_slot
             data.animation_data.use_nla = data_nla
             if not had_data_animation:
                 data.animation_data_clear()
-            badge.__exit__(None, None, None)
             context.scene.frame_start = original_frame_start
             context.scene.frame_end = original_frame_end
             if original_action and armature_object.animation_data:

@@ -127,4 +127,7 @@ with patch.object(preview, '_uv_grid', side_effect=AssertionError('Rebuilt motio
     preview._revisions[prm.as_pointer()] = 1
     preview.update_material(mat, [obj], playing=True)
     assert preview._cache[mat.as_pointer()]['skin_terms'] is not terms
+    preview.update_material(mat, [obj])
+    offset.value = (1, 1, .3, 0)
+    preview.update_material(mat, [obj], playing=True)
 print('SOLID_MASKED_EYE_MOTION_OK')

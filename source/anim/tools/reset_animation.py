@@ -75,6 +75,8 @@ class SUB_OT_reset_bone_locations(BatchOperator, Operator):
                           cancellable=True, modal=getattr(self, '_batch_timer', None) is not None) as progress:
                 for index, action in enumerate(actions_to_process):
                     if not (yield from progress.before_item(index, action.name)):
+                        if not results:
+                            return {'CANCELLED'}
                         break
                     if armature.animation_data:
                         armature.animation_data.action = action

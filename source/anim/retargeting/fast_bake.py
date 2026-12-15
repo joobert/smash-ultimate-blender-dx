@@ -534,6 +534,31 @@ def _sample_action_packed(*args, **kwargs):
     return run_bake_steps(_sample_steps(*args, **kwargs))
 
 
+_DELTA_DEFAULTS = {
+    'delta_location': (0, 0, 0), 'delta_scale': (1, 1, 1),
+    'delta_rotation_euler': (0, 0, 0), 'delta_rotation_quaternion': (1, 0, 0, 0),
+}
+
+
+def _object_channels(obj, *, static=False):
+    """Snapshot individual channels so a zero scale never loses the rotation."""
+    from ..fcurve_compat import get_fcurves_for_assigned_slot
+    channels = {path: list(getattr(obj, path)) for path in (*_TRANSFORM_PROPS, *_DELTA_DEFAULTS)}
+    if static:
+        # Animated components belong to the clip, not the rig placement.
+        # Leave unkeyed axes alone, including offsets on partially keyed rigs.
+        for curve in (*get_fcurves_for_assigned_slot(obj), *obj.animation_data.drivers):
+            path, i = curve.data_path, curve.array_index
+            if path in channels and not curve.mute and 0 <= i < len(channels[path]):
+                channels[path][i] = obj.bl_rna.properties[path].default_array[i]
+    return channels
+
+
+def _set_channels(obj, channels):
+    for path, values in channels.items():
+        setattr(obj, path, values)
+
+
 def _sample_steps(
     eval_scene,
     eval_view_layer,
@@ -560,8 +585,14 @@ def _sample_steps(
     _reset_pose(source)
     if source != dest:
         _reset_pose(dest)
-    source.matrix_basis = Matrix(source_basis)
-    dest.matrix_basis = Matrix(dest_basis)
+    if source != dest:
+        _set_channels(source, source_basis)
+    _set_channels(dest, dest_basis)
+    # Delta transforms are evaluated into the roots and removed after baking.
+    _set_channels(dest, _DELTA_DEFAULTS)
+    placement_inv = dest.matrix_basis.inverted_safe()
+    for path in _DELTA_DEFAULTS:
+        setattr(dest, path, dest_basis[path])
     _assign_driving_action(source, action, slot_handle)
 
     start, end = action_frame_range_safe(action)
@@ -590,7 +621,6 @@ def _sample_steps(
     # Keep the armature at its original placement. Move the evaluated pose into
     # that space once, so Trans and independent roots (e.g. IK targets) follow
     # object motion without applying it again to ordinary child channels.
-    placement_inv = Matrix(dest_basis).inverted_safe()
 
     def pose_offset(evaluated):
         local = (evaluated.matrix_parent_inverse.inverted_safe() @ evaluated.matrix_local
@@ -1241,8 +1271,15 @@ def _live_samples(context, source, dest, actions, names, bases, slots, interacti
 
 def is_rig_ik_constraint(armature, owner, constraint):
     """Keep the rig's solver and outputs, never the links to the motion source."""
-    if owner == armature or getattr(constraint, 'target', None) != armature:
+    if owner == armature:
         return False
+    if constraint.type == 'LIMIT_LOCATION' and owner.name.startswith('BL_SUB_IK_'):
+        return True
+    if getattr(constraint, 'target', None) != armature:
+        return False
+    if (constraint.type == 'COPY_ROTATION' and owner.name.startswith(('Foot', 'Hand'))
+            and constraint.subtarget == owner.name[:4] + 'IK' + owner.name[4:]):
+        return True
     return (owner.name.startswith('BL_SUB_IK_') or constraint.name.startswith('SUB IK ')
             or constraint.type in {'IK', 'SPLINE_IK'}
             or getattr(constraint, 'subtarget', '').startswith('BL_SUB_IK_'))
@@ -1270,9 +1307,9 @@ def bake_visual_steps(context, source, dest, actions, fake_user_new=True,
         obj.animation_data_create()
     objects = list(dict.fromkeys((source, dest)))
     states = [(obj, obj.animation_data.action, getattr(obj.animation_data, 'action_slot', None),
-               obj.matrix_basis.copy(), [pb.matrix_basis.copy() for pb in obj.pose.bones]) for obj in objects]
+               _object_channels(obj), [pb.matrix_basis.copy() for pb in obj.pose.bones]) for obj in objects]
     frame, subframe = context.scene.frame_current, context.scene.frame_subframe
-    bases = [list(map(list, obj.matrix_basis)) for obj in (source, dest)]
+    bases = [_object_channels(obj, static=True) for obj in (source, dest)]
     write_specs = _build_bone_write_specs(dest, names)
     if skip_unkeyed:
         dest_source_map = _build_dest_source_bone_map(source, dest)
@@ -1346,6 +1383,7 @@ def bake_visual_steps(context, source, dest, actions, fake_user_new=True,
             # Nothing finished before the cancel: roll back exactly as on failure.
             success = bool(baked)
     finally:
+        badge.__exit__(None, None, None)
         if success and cancelled:
             # Unbaked originals get their names back, as if never touched.
             for index, (action, name, fake) in enumerate(zip(actions, original_names, original_fake)):
@@ -1362,10 +1400,12 @@ def bake_visual_steps(context, source, dest, actions, fake_user_new=True,
             assign_action(obj.animation_data, action)
             if slot is not None and action is not None:
                 obj.animation_data.action_slot = slot
-            obj.matrix_basis = basis
+            _set_channels(obj, basis)
             for bone, matrix in zip(obj.pose.bones, pose):
                 bone.matrix_basis = matrix
-        if success:
+        if success and not cancelled:
+            _set_channels(dest, bases[1])
+            _set_channels(dest, _DELTA_DEFAULTS)
             if clear_users_old and source != dest:
                 assign_action(source.animation_data, None)
                 _reset_pose(source)
@@ -1390,7 +1430,6 @@ def bake_visual_steps(context, source, dest, actions, fake_user_new=True,
                     driver.mute = True
         context.scene.frame_set(frame, subframe=subframe)
         context.view_layer.update()
-        badge.__exit__(None, None, None)
     print(f'{log_label}: baked {len(baked)} actions using ' + ('Blender worker processes' if use_workers else 'live evaluation')
           + (f' (cancelled, {len(actions) - len(baked)} not baked)' if cancelled else ''))
     return [(actions[i], baked[i]) for i in sorted(baked)]

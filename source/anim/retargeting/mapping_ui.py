@@ -28,12 +28,18 @@ def is_mappable_armature(ob) -> bool:
     return ob is not None and ob.type == 'ARMATURE' and hasattr(ob.data, 'expykit_retarget')
 
 
+def _core_slots(spine):
+    if spine.spine:
+        return (*CORE_SLOTS[:-1], ('spine', 'Lower Spine'), CORE_SLOTS[-1])
+    return CORE_SLOTS
+
+
 def section_slots(arm_data, section: str) -> list[tuple[object, str]]:
     """(property group, attribute) pairs shown for one section of an armature's mapping."""
     skeleton = arm_data.expykit_retarget
     twist = arm_data.expykit_twist_on
     if section == 'core':
-        return [(skeleton.spine, slot) for slot, _ in CORE_SLOTS]
+        return [(skeleton.spine, slot) for slot, _ in _core_slots(skeleton.spine)]
     if section in {'arms', 'legs'}:
         limb = 'arm' if section == 'arms' else 'leg'
         slots = (ARM_TWIST_SLOTS if twist else ARM_SLOTS) if limb == 'arm' else (LEG_TWIST_SLOTS if twist else LEG_SLOTS)
@@ -130,7 +136,7 @@ class SUB_OT_retarget_populate_finger(bpy.types.Operator):
         # Start at the last known bone so an explicit choice resolves a branch.
         anchor = max((i for i, name in enumerate(names) if name), default=0)
         active = context.active_pose_bone
-        bone = data.bones.get(names[anchor]) if names[anchor] else (active.bone if active else None)
+        bone = data.bones.get(names[anchor]) if names[anchor] else (active.bone if active and active.id_data == context.object else None)
         if bone is None:
             self.report({'WARNING'}, 'Map a finger bone or select its first bone in Pose Mode')
             return {'CANCELLED'}
@@ -224,7 +230,7 @@ def _mirror_row(layout, right_attr: str, left_attr: str, ob=None):
 
 def draw_core(layout, ob):
     spine = ob.data.expykit_retarget.spine
-    for slot, label in CORE_SLOTS:
+    for slot, label in _core_slots(spine):
         row = layout.row(align=True)
         row.alert = not getattr(spine, slot)
         row.prop_search(spine, slot, ob.data, 'bones', text=label)

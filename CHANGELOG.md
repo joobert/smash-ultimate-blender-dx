@@ -12,6 +12,12 @@ that aren't headed by a version number (like "Unreleased") are never shown.
 
 ## Unreleased
 
+- Choose Smash in Solid shading for material colors and skin shading, or keep Texture for animated eyes.
+- Apply a whole-armature pose as the rest pose while preserving mesh modifiers, custom normals and shape keys.
+- Review retarget mappings, fill finger chains, and keep editable IK controls after baking.
+- Bake object motion into root bones and speed up evaluated animation exports.
+- Track batch progress in the status bar and press Esc to stop between items.
+- Start Animation Scroll before selecting a rig and use compact Studio Hub tabs in narrow sidebars.
 - The Ultimate tab is reorganized around a Studio Hub with Model, Anim, Rig, Prep, and Stage tabs; Model and Animation importers and exporters are merged into Model I/O and Animation I/O panels.
 - Panel Presets are removed; the Studio Hub tabs replace them, and a saved Panel Presets Smash Toolbar button is hidden.
 - Animation Rig & IK splits into Anim Rig and IK Tools modes with flat collapsible sections for Custom IK Bones, Live Floor Contact, Pin in Place, and Bulk IK.

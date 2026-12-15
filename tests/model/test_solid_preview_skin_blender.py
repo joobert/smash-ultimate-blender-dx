@@ -60,6 +60,8 @@ expected = [.2158605*.5, .05126946, .00303527, 200/255]
 np.testing.assert_allclose(pixels()[0, 0], expected, atol=1e-6)
 sample = preview._sample(byte, np.array([[[.5, .5]]]), 'EXTEND')
 np.testing.assert_allclose(sample[0, 0], [.2158605, *expected[1:]], atol=1e-6)
+raw = preview._sample(byte, np.array([[[.5, .5]]]), 'EXTEND', raw=True)
+np.testing.assert_allclose(raw[0, 0], np.array([128, 64, 10, 200])/255, atol=1e-6)
 byte.colorspace_settings.name = 'Non-Color'
 byte.pixels.foreach_set(np.tile(np.array([128, 64, 10, 200], dtype=np.float32)/255, 64))
 np.testing.assert_allclose(pixels()[0, 0], np.array([64, 64, 10, 200])/255, atol=1e-6)

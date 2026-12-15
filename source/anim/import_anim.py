@@ -444,7 +444,7 @@ def import_animation_steps(context, operator, filepaths, succeeded=None, *, raw=
         return 0, 0
 
     ssp = context.scene.sub_scene_properties
-    obj = context.object
+    obj = context.active_object if raw else context.object
     include_transform = raw or ssp.anim_include_transform
     include_material = not raw and ssp.anim_include_material
     include_visibility = not raw and ssp.anim_include_visibility

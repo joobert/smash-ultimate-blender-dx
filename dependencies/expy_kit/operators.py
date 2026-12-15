@@ -2909,9 +2909,10 @@ class BakeConstrainedActions(bpy.types.Operator):
                     use_retarget_clean=True,
                     skip_unkeyed=self.skip_unkeyed_bones,
                 )
-                if not pairs:
-                    break
                 baked_total += len(pairs)
+                if len(pairs) < len(actions_to_bake):
+                    self.report({'WARNING'}, f"Bake cancelled. Kept {baked_total} baked actions")
+                    return {'CANCELLED'}
                 first_baked = pairs[0][1] if pairs else None
 
                 if self.copy_visibility_fcurves:
@@ -2933,8 +2934,6 @@ class BakeConstrainedActions(bpy.types.Operator):
                     except Exception:
                         assign_action(bake_armature.animation_data, first_baked)
 
-                if len(pairs) < len(actions_to_bake):
-                    break
 
             if baked_total:
                 self.report({'INFO'}, f"Bake Constrained completed - {baked_total} actions baked")

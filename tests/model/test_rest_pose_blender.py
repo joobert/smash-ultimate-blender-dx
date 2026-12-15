@@ -62,3 +62,20 @@ assert body.data != outside.data and outside.data.vertices[0].co.x == 3
 assert face.hide_viewport and abs(key.data[0].co.x - 5) < 1e-5
 assert abs(body.data.vertices[0].co.x - 4) < 1e-5
 print('PASS rest pose')
+
+disabled = child('Disabled', rig)
+disabled.modifiers[0].show_viewport = False
+smooth = child('Normals', rig)
+smooth.vertex_groups[0].add([0, 1, 2], 1, 'REPLACE')
+smooth.data.polygons[0].use_smooth = True
+smooth.data.normals_split_custom_set([(1, 0, 0)] * 3)
+bone = rig.pose.bones[0]
+bone.rotation_mode = 'XYZ'
+bone.rotation_euler.y = 1.0
+bpy.context.view_layer.update()
+evaluated = smooth.evaluated_get(bpy.context.evaluated_depsgraph_get())
+expected = evaluated.data.corner_normals[0].vector.copy()
+assert expected.y > .7, expected
+assert bpy.ops.sub.apply_pose_as_rest_pose() == {'FINISHED'}
+assert (smooth.data.corner_normals[0].vector - expected).length < .001
+assert tuple(disabled.data.vertices[0].co) == (1, 0, 0)

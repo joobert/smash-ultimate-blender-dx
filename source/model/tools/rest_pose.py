@@ -20,12 +20,19 @@ def _restore_shared_mesh(obj, original):
     bpy.data.meshes.remove(copy)
 
 
-def _write_coordinates(mesh, arrays):
+def _custom_normals(mesh):
+    if mesh.has_custom_normals:
+        return [tuple(corner.vector) for corner in mesh.corner_normals]
+
+
+def _write_coordinates(mesh, arrays, normals):
     mesh.vertices.foreach_set("co", arrays[0])
     if mesh.shape_keys:
         for block, values in zip(mesh.shape_keys.key_blocks, arrays[1:]):
             block.data.foreach_set("co", values)
     mesh.update()
+    if normals is not None:
+        mesh.normals_split_custom_set(normals)
 
 
 def _deformed_coordinates(context, obj, rig):
@@ -38,10 +45,8 @@ def _deformed_coordinates(context, obj, rig):
         scratch.hide_viewport = False
         context.scene.collection.objects.link(scratch)
         for mod in list(scratch.modifiers):
-            if mod.type != 'ARMATURE' or mod.object != rig:
+            if mod.type != 'ARMATURE' or mod.object != rig or not mod.show_viewport:
                 scratch.modifiers.remove(mod)
-            else:
-                mod.show_viewport = True
 
         # Blender cannot apply a modifier directly to a shape-keyed mesh.
         # Deform the basis and every key independently, retaining the live keys.
@@ -50,11 +55,18 @@ def _deformed_coordinates(context, obj, rig):
             scratch.shape_key_clear()
         blocks = keys.key_blocks if keys else (None,)
         results = []
+        normals = None
         with context.temp_override(object=scratch, active_object=scratch):
             for block in blocks:
                 if block is not None:
                     mesh.vertices.foreach_set("co", _coordinates(block.data))
                     mesh.update()
+                if not results and mesh.has_custom_normals:
+                    # Capture evaluated basis normals before applying modifiers.
+                    # Later keys deform positions only and must not replace them.
+                    context.view_layer.update()
+                    evaluated = scratch.evaluated_get(context.evaluated_depsgraph_get())
+                    normals = _custom_normals(evaluated.data)
                 for mod in list(scratch.modifiers):
                     name = mod.name
                     if block is not None and block != blocks[-1]:
@@ -65,7 +77,7 @@ def _deformed_coordinates(context, obj, rig):
                     if 'FINISHED' not in bpy.ops.object.modifier_apply(modifier=name):
                         raise RuntimeError(f"Could not apply {name} on {obj.name}")
                 results.append(_coordinates(mesh.vertices))
-        return [results[0], *results] if keys else results
+        return ([results[0], *results] if keys else results), normals
     finally:
         bpy.data.objects.remove(scratch, do_unlink=True)
         bpy.data.meshes.remove(mesh)
@@ -86,7 +98,7 @@ class SUB_OT_apply_pose_as_rest_pose(bpy.types.Operator):
         rig = context.active_object
         mode = rig.mode
         targets = [obj for obj in rig.children_recursive if obj.type == 'MESH'
-                   and any(m.type == 'ARMATURE' and m.object == rig for m in obj.modifiers)]
+                   and any(m.type == 'ARMATURE' and m.object == rig and m.show_viewport for m in obj.modifiers)]
         for obj in targets:
             if not obj.is_editable or not obj.data.is_editable:
                 self.report({'ERROR'}, f"Cannot edit child mesh {obj.name}")
@@ -98,7 +110,7 @@ class SUB_OT_apply_pose_as_rest_pose(bpy.types.Operator):
             # Undo mesh edits if a later modifier or the final pose apply fails.
             with ExitStack() as rollback:
                 staged = [(obj, _deformed_coordinates(context, obj, rig)) for obj in targets]
-                for obj, coords in staged:
+                for obj, (coords, normals) in staged:
                     mesh = obj.data
                     if mesh.users > 1:
                         obj.data = mesh.copy()
@@ -107,8 +119,8 @@ class SUB_OT_apply_pose_as_rest_pose(bpy.types.Operator):
                         original = [_coordinates(mesh.vertices)]
                         if mesh.shape_keys:
                             original.extend(_coordinates(k.data) for k in mesh.shape_keys.key_blocks)
-                        rollback.callback(_write_coordinates, mesh, original)
-                    _write_coordinates(obj.data, coords)
+                        rollback.callback(_write_coordinates, mesh, original, _custom_normals(mesh))
+                    _write_coordinates(obj.data, coords, normals)
                 bpy.ops.object.mode_set(mode='POSE')
                 if 'FINISHED' not in bpy.ops.pose.armature_apply(selected=False):
                     raise RuntimeError("Could not apply the armature pose")

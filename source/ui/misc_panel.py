@@ -518,7 +518,6 @@ class SUB_PT_model_tools(Panel):
         sub.enabled = has_armature
         sub.operator("sub.delete_unweighted_bones", text="Delete Unweighted Bones")
         col.operator("sub.set_armature_rolls", text="Set Roll Values")
-        col.operator("sub.apply_pose_as_rest_pose")
         sub = layout.row()
         sub.enabled = bone_mode
         sub.prop(ssp, "armature_roll_selected_only", text="Only selected bones")
@@ -536,6 +535,7 @@ class SUB_PT_model_tools(Panel):
                 actions.operator("sub.set_unmatched_rolls")
                 actions.operator("sub.clear_unmatched_rolls", text="", icon="X")
 
+        layout.operator("sub.apply_pose_as_rest_pose")
         layout.separator(factor=0.5)
         body = _section(layout, "sub_model_roll_copier", "Roll Value Copier", icon="BONE_DATA")
         if body is not None:

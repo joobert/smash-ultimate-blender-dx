@@ -602,6 +602,10 @@ class SUB_OP_toggle_animation_scroll_modal(Operator):
     bl_description = 'Toggle wheel scrolling over the Action selector. Follows the selected armature'
     bl_options = {'INTERNAL'}
 
+    @classmethod
+    def poll(cls, context):
+        return context.window is not None
+
     def execute(self, context):
         if SUB_OP_animation_scroll_modal._running:
             SUB_OP_animation_scroll_modal._should_auto_stop = True

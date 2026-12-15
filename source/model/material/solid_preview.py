@@ -7,6 +7,7 @@ from collections import OrderedDict
 import ctypes as ct
 from functools import lru_cache
 import logging
+import tempfile
 from pathlib import Path
 from time import monotonic
 import bpy
@@ -20,6 +21,7 @@ _cache = {}
 _motion_until = {}
 _STUDIO_LIGHT = 'Smash Studio.sl'
 _original_color_picker = None
+_light_directory = None
 _eye_frames = OrderedDict()
 _MOTION_LIMIT = 128
 _revisions = {}
@@ -121,10 +123,10 @@ def _native_overlay(result, image, state, extension, uv, transform):
     return True
 
 
-def _sample(image, uv, extension, *, motion_state=None):
+def _sample(image, uv, extension, *, motion_state=None, raw=False):
     if image is None or min(image.size) < 1:
         return np.zeros((*uv.shape[:-1], 4), dtype=np.float32)
-    pixels = _source_pixels(image, motion_state)
+    pixels = _pixels(image) if raw else _source_pixels(image, motion_state)
     h, w = pixels.shape[:2]
     uv = np.asarray(uv, dtype=np.float32)
     modes = extension if isinstance(extension, tuple) else (extension, extension)
@@ -363,6 +365,8 @@ def update_material(material, meshes, arma=None, scene=None, *, check_uv=True,
                 motion_uv = cached.get('motion_uv')
             elif cached and cached.get('motion_uv') and cached['motion_uv'][0] == geometry_key:
                 uv, second = cached['motion_uv'][1]
+                # Swap the two grids so stopping playback can reuse the full one.
+                motion_uv = (cached['geometry'], cached['uv'])
             else:
                 uv, second = _uv_grid(meshes, material, (h,w))
             # Rasterizing a second UV set walks every triangle in Python.
@@ -386,10 +390,10 @@ def update_material(material, meshes, arma=None, scene=None, *, check_uv=True,
             # source pixels. Avoid constructing the general bilinear indices.
             if (image and state and tuple(image.size) == (2*w, 2*h)
                     and (index == 4 or (index in (0, 2) and first_transform == (1,1,0,0)))):
-                src = _source_pixels(image, state)
+                src = _pixels(image) if index == 4 else _source_pixels(image, state)
                 return ((src[::2, ::2] + src[::2, 1::2]) +
                         (src[1::2, ::2] + src[1::2, 1::2])) * .25
-            return _sample(image, coords, wrapping, motion_state=state)
+            return _sample(image, coords, wrapping, motion_state=state, raw=index == 4)
 
         bases = None
         cache_bases = layered or pointer in _motion_until
@@ -670,14 +674,18 @@ def _visible_entries(scene):
     if _structure_dirty or _index is None or _index['key'] != key:
         previous = _index or {}
         catalog = previous.get('catalog', {})
+        if previous and previous['key'][-1] != scene.sub_smash_solid:
+            _dirty.update(catalog)
         objects = [obj for obj in scene.objects if obj.type == 'MESH']
         groups = {}
         for obj in objects:
             for slot in obj.material_slots:
                 mat = slot.material
-                if not scene.sub_smash_solid and not is_eye_material(mat):
-                    continue
                 if mat and mat.use_nodes and mat.node_tree and mat.sub_matl_data.shader_label:
+                    if not scene.sub_smash_solid and not is_eye_material(mat):
+                        # Custom eye names need an animated second UV layer.
+                        if mat.sub_matl_data.vectors.get('CustomVector31') is None:
+                            continue
                     group = groups.setdefault(mat, [])
                     if obj not in group:
                         group.append(obj)
@@ -690,6 +698,12 @@ def _visible_entries(scene):
             if entry is None or entry['meshes'] != meshes or entry['arma'] != arma:
                 entry = _entry(mat, meshes)
                 _dirty.add(token)
+            if not scene.sub_smash_solid and not is_eye_material(mat):
+                if not entry['eye']:
+                    continue
+                _classify({token: entry}, scene)
+                if not entry['dynamic']:
+                    continue
             updated[token] = entry
         if not scene.sub_smash_solid:
             objects = list(dict.fromkeys(obj for group in groups.values() for obj in group))
@@ -872,6 +886,8 @@ def _changed(_scene, depsgraph):
             _revisions[token] = _revisions.get(token, 0) + 1
             _dirty.update(entries)
         elif isinstance(data, bpy.types.Material):
+            if token not in entries and data.sub_matl_data.vectors.get('CustomVector31'):
+                _structure_dirty = True
             (_deferred_material_edits if playing else _dirty).add(token)
         elif isinstance(data, bpy.types.NodeTree) and token in trees:
             (_deferred_material_edits if playing else _dirty).add(trees[token])
@@ -922,11 +938,36 @@ def _playing():
 
 
 def _offer_studio_light():
-    # Make the bundled preset selectable without changing any viewport.
-    lights = bpy.context.preferences.studio_lights
-    path = Path(__file__).with_name(_STUDIO_LIGHT)
-    if not lights.get(_STUDIO_LIGHT) and path.is_file():
-        lights.load(str(path), 'STUDIO')
+    # Blender deletes user-defined light files when removed in Preferences.
+    # Only hand it a disposable copy, never the installed add-on asset.
+    global _light_directory
+    try:
+        lights = bpy.context.preferences.studio_lights
+        path = Path(__file__).with_name(_STUDIO_LIGHT)
+        if lights.get(_STUDIO_LIGHT) or not path.is_file():
+            return
+        _light_directory = tempfile.TemporaryDirectory(prefix='sub-light-')
+        copy = Path(_light_directory.name) / path.name
+        copy.write_bytes(path.read_bytes())
+        lights.load(str(copy), 'STUDIO')
+    except Exception:
+        _log.exception('Could not offer Smash Studio light')
+
+
+def _remove_studio_light():
+    global _light_directory
+    if _light_directory is None:
+        return
+    try:
+        lights = bpy.context.preferences.studio_lights
+        light = lights.get(_STUDIO_LIGHT)
+        if light and Path(light.path) == Path(_light_directory.name) / _STUDIO_LIGHT:
+            lights.remove(light)
+    except Exception:
+        _log.exception('Could not remove Smash Studio light')
+    finally:
+        _light_directory.cleanup()
+        _light_directory = None
 
 
 def _timer():
@@ -952,6 +993,10 @@ class SUB_OT_solid_color(bpy.types.Operator):
     bl_options = {'INTERNAL'}
 
     smash: bpy.props.BoolProperty(options={'SKIP_SAVE'})
+
+    @classmethod
+    def poll(cls, context):
+        return getattr(context.space_data, 'type', None) == 'VIEW_3D' and context.scene is not None
 
     @classmethod
     def description(cls, context, properties):
@@ -999,17 +1044,30 @@ def _draw_color_picker(self, context):
 
 
 def register():
+    if SUB_OT_solid_color.is_registered:
+        return
+    try:
+        _register()
+    except Exception:
+        unregister()
+        raise
+
+
+def _register():
     global _original_color_picker
     _offer_studio_light()
     bpy.utils.register_class(SUB_OT_solid_color)
     bpy.types.Scene.sub_smash_solid = bpy.props.BoolProperty(name='Smash', default=False, options=set())
-    panel = bpy.types.VIEW3D_PT_shading_color
-    _original_color_picker = panel._draw_color_type
-    panel._draw_color_type = _draw_color_picker
+    panel = getattr(bpy.types, 'VIEW3D_PT_shading_color', None)
+    if hasattr(panel, '_draw_color_type') and panel._draw_color_type is not _draw_color_picker:
+        _original_color_picker = panel._draw_color_type
+        panel._draw_color_type = _draw_color_picker
     if _frame not in bpy.app.handlers.frame_change_post:
         bpy.app.handlers.frame_change_post.append(_frame)
     if _changed not in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.append(_changed)
+    if _load not in bpy.app.handlers.redo_post:
+        bpy.app.handlers.redo_post.append(_load)
     if _load not in bpy.app.handlers.undo_post:
         bpy.app.handlers.undo_post.append(_load)
     if _load not in bpy.app.handlers.load_post:
@@ -1020,18 +1078,23 @@ def register():
 
 
 def unregister():
-    global _needs_restore
-    panel = bpy.types.VIEW3D_PT_shading_color
-    if panel._draw_color_type is _draw_color_picker:
+    global _needs_restore, _original_color_picker
+    panel = getattr(bpy.types, 'VIEW3D_PT_shading_color', None)
+    if getattr(panel, '_draw_color_type', None) is _draw_color_picker:
         panel._draw_color_type = _original_color_picker
-    del bpy.types.Scene.sub_smash_solid
-    bpy.utils.unregister_class(SUB_OT_solid_color)
+    _original_color_picker = None
+    if hasattr(bpy.types.Scene, 'sub_smash_solid'):
+        del bpy.types.Scene.sub_smash_solid
+    if SUB_OT_solid_color.is_registered:
+        bpy.utils.unregister_class(SUB_OT_solid_color)
+    _remove_studio_light()
     if bpy.app.timers.is_registered(_timer):
         bpy.app.timers.unregister(_timer)
     bpy.msgbus.clear_by_owner(_message_owner)
     for handlers, handler in ((bpy.app.handlers.frame_change_post, _frame),
                               (bpy.app.handlers.load_post, _load),
                               (bpy.app.handlers.undo_post, _load),
+                              (bpy.app.handlers.redo_post, _load),
                               (bpy.app.handlers.depsgraph_update_post, _changed)):
         if handler in handlers:
             handlers.remove(handler)

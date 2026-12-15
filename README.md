@@ -59,6 +59,15 @@ After updating native plugins, **fully quit and reopen Blender** (F3 reload isn'
 
 Panels in the 3D Viewport's **Ultimate** sidebar tab (`N`) have a small **?** button in their header linking straight to docs (you can turn those off in add-on preferences). Hover any control for a quick tooltip.
 
+### Preview, retarget and bake
+
+- In the **Solid** shading popover, choose **Texture** for original textures with animated eyes or **Smash** for material tinting and skin shading. The choice affects textured views of the scene. Both keep your lighting. **Smash Studio** is an optional studio light.
+- In **Model Tools > Whole Armature**, use **Apply Pose as Rest Pose** to update child meshes and their shape keys. It uses enabled Armature modifiers for the selected rig and keeps the modifier stacks intact.
+- In retargeting Step 3, check the mappings before continuing to Bind. **Auto Populate Finger** follows the chain from a mapped joint or selected base bone. A mapped **Lower Spine** appears in Core so you can change or clear it.
+- **Bake Actions** puts object motion on root bones such as `Trans`. Enable **Keep IK Bones** to edit the IK controls afterward. Re-bake older clips to replace object keys.
+- Watch batch progress in the status bar. **Esc** keeps finished items. After a partial retarget bake the source stays visible and the rig stays bound.
+- **Animation Scroll** follows the selected armature. You can start it before selecting one. Narrow Studio Hub sidebars show compact icon tabs.
+
 ### Animation Importer and Exporter
 
 ![Ultimate tab: model and animation importer](docs/readme/ultimate-tab.png)

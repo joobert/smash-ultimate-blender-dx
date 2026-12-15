@@ -1744,6 +1744,10 @@ class ULTIMATE_OT_bake_actions(bpy.types.Operator):
         return bool(ob and ob.type == 'ARMATURE')
     
     def _select_bake_target(self, context):
+        from ...core.progress import operation_in_progress
+        if operation_in_progress():
+            self.report({'WARNING'}, 'Wait for the current operation to finish')
+            return False
         receiver, driver = guided.bound_pair(context.scene)
         if not context.scene.expykit_bind_is_active or not receiver or not driver:
             driver = context.object
@@ -1897,9 +1901,11 @@ class ULTIMATE_OT_bake_actions(bpy.types.Operator):
 
     def cancel(self, context):
         if getattr(self, '_timer', None) is not None:
-            context.window_manager.event_timer_remove(self._timer)
-            self._timer = None
-            self._steps.close()
+            try:
+                context.window_manager.event_timer_remove(self._timer)
+            finally:
+                self._timer = None
+                self._steps.close()
 
     def _execute_bake_visible(self, context, interactive):
         """Bake using visual keying - bulk bakes all actions like the constrained mode"""
@@ -1956,7 +1962,8 @@ class ULTIMATE_OT_bake_actions(bpy.types.Operator):
                 skip_unkeyed=self.skip_unkeyed_bones,
             )
             baked_count = len(pairs)
-            if not baked_count:
+            if baked_count < total_actions:
+                self.report({'WARNING'}, f"Bake cancelled. Kept {baked_count}/{total_actions} actions")
                 return {'CANCELLED'}
             
             # Clear constraints after all baking is done

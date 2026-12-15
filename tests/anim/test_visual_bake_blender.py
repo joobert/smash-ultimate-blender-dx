@@ -229,7 +229,7 @@ def check_live_samples_no_temp_scene_override_leak():
     orig_scene = bpy.context.scene
     orig_vl = bpy.context.view_layer
     names = [b.name for b in dest.pose.bones]
-    bases = [list(map(list, obj.matrix_basis)) for obj in (source, dest)]
+    bases = [baker._object_channels(obj, static=True) for obj in (source, dest)]
     slots = [None] * len(actions)
 
     yielded = 0
@@ -339,4 +339,52 @@ def check_unkeyed_bones_skipped_in_retarget_bake():
 
 
 check_unkeyed_bones_skipped_in_retarget_bake()
+
+
+def check_object_motion(start):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    obj = rig('Animated')
+    obj.location.y = 8
+    obj.delta_location.z = 3
+    for frame in (1, 2, 3):
+        obj.location.x = frame * 2
+        obj.delta_location.x = frame
+        obj.scale.x = 0 if frame == 2 else 1
+        for path in ('location', 'delta_location', 'scale'):
+            obj.keyframe_insert(path, index=0, frame=frame)
+    bpy.context.scene.frame_set(start)
+    action = obj.animation_data.action
+    baker.bake_visual_actions(bpy.context, obj, obj, [action], parallel=False)
+    for frame in (1, 2, 3):
+        bpy.context.scene.frame_set(frame)
+        assert tuple(obj.location) == (0, 8, 0), obj.location
+        assert tuple(obj.delta_location) == (0, 0, 0)
+        assert tuple(obj.scale) == (1, 1, 1)
+        root = obj.pose.bones['root']
+        assert abs(root.matrix.translation.x - frame * 3) < 1e-5, root.matrix
+        assert abs(root.matrix.translation.z - 3) < 1e-5, root.matrix
+
+
+check_object_motion(1)
+check_object_motion(2)
+
+
+def check_partial_cancel():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    source, dest = rig('Source'), rig('Destination')
+    constraint = dest.pose.bones['root'].constraints.new('COPY_TRANSFORMS')
+    constraint.target, constraint.subtarget = source, 'root'
+    actions = [clip(source, 'First'), clip(source, 'Second')]
+    steps = baker.bake_visual_steps(bpy.context, source, dest, actions, parallel=False, interactive=True)
+    badge = next(steps)
+    while badge.done < 1:
+        badge = next(steps)
+    badge.request_cancel()
+    pairs = baker.run_bake_steps(steps)
+    assert len(pairs) == 1 and pairs[0][1].name == 'First'
+    assert source.animation_data.action == actions[1] and actions[1].name == 'Second'
+    assert dest.animation_data.action is None and not constraint.mute
+
+
+check_partial_cancel()
 print('ALL VISUAL BAKE TESTS PASSED')

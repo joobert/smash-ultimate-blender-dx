@@ -80,6 +80,10 @@ def finish_steps(steps):
             return done.value
 
 
+def operation_in_progress():
+    return bool(_stack)
+
+
 class BatchOperator:
     """Run short slices on Blender's main thread. Only yield outside context overrides."""
 
@@ -128,9 +132,11 @@ class BatchOperator:
 
     def cancel(self, context):
         if getattr(self, '_batch_timer', None) is not None:
-            context.window_manager.event_timer_remove(self._batch_timer)
-            self._batch_timer = None
-            self._batch_steps.close()
+            try:
+                context.window_manager.event_timer_remove(self._batch_timer)
+            finally:
+                self._batch_timer = None
+                self._batch_steps.close()
 
 
 # Allow the first progress display to paint before expensive setup.
@@ -222,6 +228,7 @@ class Progress:
 
     def request_cancel(self):
         self.root._cancelled = True
+        _Root.refresh(force=True)
 
     def follow_mouse(self, event):
         if self.root.modal and _Root.badge:
@@ -332,13 +339,18 @@ def register():
 
 def unregister():
     if not bpy.app.background:
-        bpy.types.STATUSBAR_HT_header.remove(_draw_status_progress)
+        try:
+            bpy.types.STATUSBAR_HT_header.remove(_draw_status_progress)
+        except (AttributeError, ValueError, RuntimeError):
+            pass
         if _clear_status_regions in bpy.app.handlers.load_pre:
             bpy.app.handlers.load_pre.remove(_clear_status_regions)
         _clear_status_regions()
 
 
 def _draw_status_progress(self, context):
+    if context.window is None:
+        return
     _status_regions[context.window.as_pointer()] = context.region
     if not _stack or context.window != _Root.status_window:
         return
@@ -394,7 +406,11 @@ class _Root:
 
     @classmethod
     def redraw_status(cls):
-        key = cls.status_window.as_pointer()
+        try:
+            key = cls.status_window.as_pointer()
+        except ReferenceError:
+            cls.status_window = None
+            return
         region = _status_regions.get(key)
         if region is not None:
             try:
