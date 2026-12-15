@@ -565,23 +565,27 @@ def update_eye(obj, arma):
     return bool(material and update_material(material, [obj], arma))
 
 
+def _restore_uv(mesh):
+    if PREVIOUS_UV in mesh:
+        previous = mesh.uv_layers.get(mesh[PREVIOUS_UV])
+        if previous:
+            mesh.uv_layers.active = previous
+        del mesh[PREVIOUS_UV]
+
+
+def _restore_material(mat):
+    if mat and PREVIOUS in mat:
+        if mat.node_tree:
+            mat.node_tree.nodes.active = mat.node_tree.nodes.get(mat[PREVIOUS])
+        del mat[PREVIOUS]
+
+
 def restore(scene):
     for obj in scene.objects:
-        if obj.type != 'MESH':
-            continue
-        mesh = obj.data
-        if PREVIOUS_UV in mesh:
-            previous = mesh.uv_layers.get(mesh[PREVIOUS_UV])
-            if previous:
-                mesh.uv_layers.active = previous
-            del mesh[PREVIOUS_UV]
-        for slot in obj.material_slots:
-            mat = slot.material
-            if mat and PREVIOUS in mat:
-                if mat.node_tree:
-                    mat.node_tree.nodes.active = mat.node_tree.nodes.get(mat[PREVIOUS])
-                del mat[PREVIOUS]
-
+        if obj.type == 'MESH':
+            _restore_uv(obj.data)
+            for slot in obj.material_slots:
+                _restore_material(slot.material)
 
 
 def _entry(material, meshes):
@@ -664,6 +668,25 @@ def _classify(entries, scene):
         entry['poll'] = entry['live'] or bool(entry['eye'] and live and arma
                                                and eye_rig.has_eye_look_controls(arma))
         entry['dynamic'] = entry['poll'] or any(animated(data, path) for data, path in entry['readers'])
+        entry['enabled'] = (scene.sub_smash_solid or eye_rig.is_eye_material(entry['material'])
+                            or (entry['eye'] and entry['dynamic']))
+
+
+def _release_inactive_previews(catalog):
+    # Keep inactive candidates indexed so assigning a new action can wake them.
+    # The UV layer belongs to the mesh and may still serve another material.
+    retired = set()
+    for token, entry in catalog.items():
+        if not entry['enabled'] and PREVIOUS in entry['material']:
+            _restore_material(entry['material'])
+            _prepared.pop(token, None)
+            _motion_until.pop(token, None)
+            retired.update(obj.data for obj in entry['meshes'])
+    if retired:
+        retired.difference_update(obj.data for entry in catalog.values() if entry['enabled']
+                                  for obj in entry['meshes'])
+        for mesh in retired:
+            _restore_uv(mesh)
 
 
 def _visible_entries(scene):
@@ -698,12 +721,6 @@ def _visible_entries(scene):
             if entry is None or entry['meshes'] != meshes or entry['arma'] != arma:
                 entry = _entry(mat, meshes)
                 _dirty.add(token)
-            if not scene.sub_smash_solid and not is_eye_material(mat):
-                if not entry['eye']:
-                    continue
-                _classify({token: entry}, scene)
-                if not entry['dynamic']:
-                    continue
             updated[token] = entry
         if not scene.sub_smash_solid:
             objects = list(dict.fromkeys(obj for group in groups.values() for obj in group))
@@ -787,6 +804,8 @@ def sync(scene, *, frame_changed=False):
                 catalog[token]['meshes'] = entry['meshes']
             animation = _animation_key(catalog, scene)
             _classify(catalog, scene)
+            if not scene.sub_smash_solid:
+                _release_inactive_previews(catalog)
             _index['animation'] = animation
             # New action bindings can replace previously animated channels.
             if animation_changed:
@@ -803,6 +822,8 @@ def sync(scene, *, frame_changed=False):
         poses = {}
         for token in sorted(pending):
             entry = catalog[token]
+            if not entry['enabled']:
+                continue
             material, arma = entry['material'], entry['arma']
             meshes = _index['visible_meshes'].get(token, entry['meshes'])
             values = None

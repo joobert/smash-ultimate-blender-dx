@@ -56,6 +56,20 @@ before = preview._pixels(mat.node_tree.nodes.active.image)
 scene.frame_set(2)
 assert np.max(np.abs(before - preview._pixels(mat.node_tree.nodes.active.image))) > .5
 assert preview.PREVIOUS not in skin
+# Removing the custom eye action releases both the active image and map1.
+saved_node = mat[preview.PREVIOUS]
+action = mat.animation_data.action
+mat.animation_data_clear()
+bpy.context.view_layer.update()
+preview._timer()
+assert preview.PREVIOUS not in mat
+assert mat.node_tree.nodes.active == mat.node_tree.nodes.get(saved_node)
+assert mesh.uv_layers.active.name == 'uvSet'
+mat.animation_data_create().action = action
+scene.frame_set(1)
+preview._timer()
+assert mat.node_tree.nodes.active.name == preview.NODE
+assert mesh.uv_layers.active.name == 'map1'
 choose(True)
 assert s.studio_light == 'Default'
 assert scene.display.shading.studio_light == 'Default'
