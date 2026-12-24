@@ -1,4 +1,5 @@
 from email.policy import default
+import re
 import typing
 import bpy
 from .registration import unregister_class
@@ -514,6 +515,52 @@ class SetToActiveBoneHelpText(bpy.types.Operator):
         col.label(text="Look for the eyedropper icons throughout the interface!")
 
 
+_SIDE_SWAP = {'left': 'right', 'right': 'left', 'l': 'r', 'r': 'l', '左': '右', '右': '左'}
+_SIDE_TOKEN = re.compile(
+    r'(?i:left|right)|[左右]|(?<![a-zA-Z])[LRlr](?=[^a-zA-Z]|[A-Z]|$)|[LR](?=\d*(?:[._ -]|$))')
+
+
+def _opposite_names(name):
+    # Blender handles standard .L/.R names, including duplicate number suffixes.
+    yield bpy.utils.flip_name(name)
+    # Also handle namespaces, Mixamo, and Smash names like FingerL11.
+    for match in reversed(list(_SIDE_TOKEN.finditer(name))):
+        token = match.group()
+        opposite = _SIDE_SWAP[token.lower()]
+        if token.isupper():
+            opposite = opposite.upper()
+        elif token.istitle():
+            opposite = opposite.title()
+        yield name[:match.start()] + opposite + name[match.end():]
+
+
+def _mirrored_bone(bones, by_lower, source, tolerance):
+    for name in _opposite_names(source.name):
+        if name == source.name:
+            continue
+        partner = bones.get(name) or by_lower.get(name.lower())
+        if partner and partner != source:
+            return partner
+
+    # Unnamed pairs can be slightly asymmetric. Require both endpoints to fit
+    # and leave coincident candidates for the user to disambiguate.
+    head, tail = source.head_local.copy(), source.tail_local.copy()
+    head.x, tail.x = -head.x, -tail.x
+    limit = max(tolerance, source.length * 0.05)
+    best, distance = None, float('inf')
+    for bone in bones:
+        if bone == source or (bone.head_local.x + bone.tail_local.x) * (head.x + tail.x) <= 0:
+            continue
+        error = max((bone.head_local - head).length, (bone.tail_local - tail).length)
+        if error > limit:
+            continue
+        if error < distance:
+            best, distance = bone, error
+        elif error == distance:
+            best = None
+    return best
+
+
 class MirrorSettings(Operator):
     """Mirror Settings to the other side"""
     bl_description = 'Mirror Settings to the other side'
@@ -528,88 +575,50 @@ class MirrorSettings(Operator):
 
     @classmethod
     def poll(cls, context):
-        if not context.object:
-            return False
-        if not context.active_pose_bone:
-            return False
-        if context.object.type != 'ARMATURE':
-            return False
-        if not context.object.data.expykit_retarget:
-            return False
-
-        return True
-
-    def _is_mirrored_vec(self, trg_head, src_head):
-        epsilon = self.tolerance
-        if abs(trg_head.x + src_head.x) > epsilon:
-            return False
-        if abs(trg_head.y - src_head.y) > epsilon:
-            return False
-        return abs(trg_head.z - src_head.z) < epsilon
-    
-    def _is_mirrored(self, src_bone, trg_bone):
-        if not self._is_mirrored_vec(src_bone.head_local, trg_bone.head_local):
-            return False
-        if not self._is_mirrored_vec(src_bone.tail_local, trg_bone.tail_local):
-            return False
-        
-        return True
-
-    def find_mirrored(self, arm_data, bone):
-        # TODO: should be in bone_utils
-        # TODO: should select best among mirror candidates
-        return next((b for b in arm_data.bones if self._is_mirrored(bone, b)), None)
+        ob = context.object
+        return ob is not None and ob.type == 'ARMATURE' and hasattr(ob.data, 'expykit_retarget')
 
     def execute(self, context):
-        if not self.src_setting:
-            return {'FINISHED'}
-        if not self.trg_setting:
-            return {'FINISHED'}
+        data = context.object.data
+        skeleton = data.expykit_retarget
+        src = getattr(skeleton, self.src_setting, None)
+        dst = getattr(skeleton, self.trg_setting, None)
+        if src is None or dst is None:
+            return {'CANCELLED'}
 
-        skeleton = context.object.data.expykit_retarget
+        by_lower = {}
+        for bone in data.bones:
+            key = bone.name.lower()
+            by_lower[key] = bone if key not in by_lower else None
 
-        try:
-            src_grp = getattr(skeleton, self.src_setting)
-        except AttributeError:
-            # TODO: warning
-            return {'FINISHED'}
-        
-        try:
-            trg_grp = getattr(skeleton, self.trg_setting)
-        except AttributeError:
-            # TODO: warning
-            return {'FINISHED'}
+        if self.src_setting.endswith('_fingers'):
+            groups = [(getattr(src, finger), getattr(dst, finger), ('a', 'b', 'c'))
+                      for finger in ('thumb', 'index', 'middle', 'ring', 'pinky')]
+        else:
+            slots = [prop.identifier for prop in src.bl_rna.properties
+                     if prop.type == 'STRING' and prop.identifier != 'name']
+            groups = [(src, dst, slots)]
 
-        arm_data = context.object.data
-        if 'fingers' in self.trg_setting:
-            for finger_name in ('thumb', 'index', 'middle', 'ring', 'pinky'):
-                for attr_name in ('a', 'b', 'c'):
-                    bone_name = getattr(getattr(src_grp, finger_name), attr_name)
-                    if not bone_name:
-                        continue
-                    m_bone = self.find_mirrored(arm_data,
-                                                arm_data.bones[bone_name])
-                    if not m_bone:
-                        continue
+        copied = 0
+        skipped = []
+        for source, target, slots in groups:
+            for slot in slots:
+                name = getattr(source, slot)
+                if not name:
+                    continue
+                bone = data.bones.get(name)
+                partner = bone and _mirrored_bone(data.bones, by_lower, bone, self.tolerance)
+                if partner:
+                    setattr(target, slot, partner.name)
+                    copied += 1
+                else:
+                    skipped.append(name)
 
-                    setattr(getattr(trg_grp, finger_name), attr_name, m_bone.name)
-
-            return {'FINISHED'}
-
-        for k, v in src_grp.items():
-            if not v:
-                continue
-
-            try:
-                bone = arm_data.bones[v]
-            except KeyError:
-                continue
-
-            m_bone = self.find_mirrored(arm_data, bone)
-            if m_bone:
-                setattr(trg_grp, k, m_bone.name)
-
-        return {'FINISHED'}
+        if skipped:
+            self.report({'WARNING'}, f'Copied {copied}, skipped {len(skipped)} unmatched bones including {skipped[0]}')
+        elif not copied:
+            self.report({'WARNING'}, 'Map bones on the source side first')
+        return {'FINISHED'} if copied else {'CANCELLED'}
 
 
 class VIEW3D_MT_retarget_presets(Menu):

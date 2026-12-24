@@ -616,7 +616,7 @@ def _assign_shape(pose_bone, widget, scale, color, center_on_bone, armature_obj=
 def _should_hide_bone(base_name):
     if base_name.startswith('H_') or base_name.startswith('S_'):
         return True
-    return base_name.endswith(('_eff', '_null', '_offset')) or base_name in {'Rot', 'LegC', 'ClavicleC'}
+    return base_name.endswith(('_eff', '_null', '_offset')) or base_name == 'Rot'
 
 
 def _ensure_trans_aim_bone(context, armature_obj):
@@ -1849,10 +1849,6 @@ def finalize_ik_controls(armature_obj, context=None):
     ik_channels.ensure(armature_obj, context)
     from .components.control_appearance import style_ik_controls
     style_ik_controls(context, armature_obj, include_plain=True)
-    for bone in armature_obj.data.bones:
-        if canonical_bone_name(bone.name) in {'LegC', 'ClavicleC'}:
-            bone.hide = True
-            bone.hide_select = True
     armature_obj.data[ARMATURE_FLAG] = True
 
 
@@ -2836,6 +2832,7 @@ def bake_ik_visual_keys(context, armature_obj):
 
 def _remove_ik_fk_switch_keys(armature_obj, limbs='BOTH'):
     """Delete the IK/FK switch channels after the pose has been baked."""
+    from ..anim.fcurve_compat import get_fcurves_for_assigned_slot
     if armature_obj is None:
         return 0
     paths = {"sub_use_ik_arms", "sub_use_ik_legs", "sub_use_ik"} if limbs == "BOTH" else {_limb_switch_prop(limbs)}
@@ -2845,7 +2842,7 @@ def _remove_ik_fk_switch_keys(armature_obj, limbs='BOTH'):
         action = getattr(anim, "action", None) if anim else None
         if action is None:
             continue
-        for fcurve in list(get_all_action_fcurves(action, id_type=id_type)):
+        for fcurve in get_fcurves_for_assigned_slot(id_data):
             if (fcurve.data_path or "") not in paths:
                 continue
             remove_fcurve(action, fcurve, id_type=id_type)
@@ -2990,7 +2987,7 @@ class SUB_OP_create_animation_rig(Operator):
     eye_look_live_preview: bpy.props.BoolProperty(
         name="Live Preview",
         description=(
-            "Start Solid Texture and Material eye look preview. "
+            "Start eye look preview in Solid (Texture or Smash) and Material Preview. "
             "On by default. Bake still has to run to create the keyframes export reads"
         ),
         default=True,
@@ -3215,10 +3212,6 @@ class SUB_OP_create_animation_rig(Operator):
                 slider_count = finger_sliders.build_finger_sliders(context, armature_obj)
                 progress.update(0.7)
 
-            for bone in armature_obj.data.bones:
-                if canonical_bone_name(bone.name) in {'LegC', 'ClavicleC'}:
-                    bone.hide = True
-                    bone.hide_select = True
             if self.hide_helpers:
                 _hide_clutter(armature_obj)
 
@@ -3340,6 +3333,11 @@ class SUB_OP_bake_and_remove_rig(Operator):
         description="Key the helper-constraint pose of the H_Exo_ bones, then mute those constraints",
         default=False,
     )
+    preserve_subframes: bpy.props.BoolProperty(
+        name="Preserve Subframes",
+        description="Insert subframe keys for slow-motion, motion blur, or scaled NLA playback (slower; not needed for .nuanmb export)",
+        default=False,
+    )
 
     @classmethod
     def poll(cls, context):
@@ -3366,6 +3364,8 @@ class SUB_OP_bake_and_remove_rig(Operator):
         layout.prop(self, "bake_fingers")
         layout.prop(self, "bake_eyes")
         layout.prop(self, "bake_ik")
+        if self.bake_ik:
+            layout.prop(self, "preserve_subframes")
         layout.prop(self, "bake_custom_components")
         from .exo_bake import draw_exo_toggle
         draw_exo_toggle(layout, self, find_target_armature(context))
@@ -3383,19 +3383,35 @@ class SUB_OP_bake_and_remove_rig(Operator):
 
         parts = []
         from . import exo_bake
-        if self.bake_exo and exo_bake.has_exo_bones(armature_obj):
+        if self.bake_exo and not self.bake_ik and exo_bake.has_exo_bones(armature_obj):
             # First, while every rig control still drives the Smash bones.
             from .ik.apply_ik_animation import _action_frame_range
             start, end = _action_frame_range(armature_obj, context.scene)
             exo_bake.bake_exo_bones(context, armature_obj, start, end)
             parts.append(f"{len(exo_bake.exo_bone_names(armature_obj))} exo bones")
-        if self.bake_custom_components:
-            from .components.component_workflow import bake_remove
-            count = bake_remove(context, armature_obj, True)
-            parts.append(f'{count} custom component bones')
         with ProgressCursor(context, "Baking rig") as progress:
             steps = int(self.bake_fingers) + int(self.bake_eyes) + int(self.bake_ik) + 1
             done = 0
+            # Reject invalid IK destinations before removing other rig controls.
+            if self.bake_ik:
+                progress.update(done / steps)
+                try:
+                    if 'FINISHED' not in bpy.ops.sub.apply_ik_animation(
+                            bake_exo=self.bake_exo, preserve_subframes=self.preserve_subframes):
+                        return {'CANCELLED'}
+                except RuntimeError as exc:
+                    self.report({'ERROR'}, str(exc))
+                    return {'CANCELLED'}
+                if self.bake_exo and exo_bake.has_exo_bones(armature_obj):
+                    parts.append(f"{len(exo_bake.exo_bone_names(armature_obj))} exo bones")
+                parts.append("IK (IK Tools bake)")
+                done += 1
+                if context.mode not in {'POSE', 'OBJECT'}:
+                    bpy.ops.object.mode_set(mode='POSE')
+            if self.bake_custom_components:
+                from .components.component_workflow import bake_remove
+                count = bake_remove(context, armature_obj, True)
+                parts.append(f'{count} custom component bones')
             if self.bake_eyes:
                 from .facial import eye_rig
                 baked = eye_rig.bake_eye_look_keys(
@@ -3418,13 +3434,6 @@ class SUB_OP_bake_and_remove_rig(Operator):
                 )
                 parts.append(f"{keyed} finger keys")
                 done += 1
-            if self.bake_ik:
-                progress.update(done / steps)
-                bpy.ops.sub.apply_ik_animation()
-                parts.append("IK (IK Tools bake)")
-                done += 1
-                if context.mode not in {'POSE', 'OBJECT'}:
-                    bpy.ops.object.mode_set(mode='POSE')
             progress.update(done / steps)
             cleared = strip_animation_rig(context, armature_obj)
             progress.update(1.0)
@@ -3867,10 +3876,23 @@ def _pose_tool_load_post(_dummy):
     _ensure_ik_drivers_on_loaded_rigs()
 
 
+def _unlock_center_bones(armature_obj):
+    """Undo, once per armature, the LegC / ClavicleC lock saved by older versions."""
+    data = armature_obj.data
+    if data is None or data.library or getattr(data, 'override_library', None) or data.get('sub_center_bones_unlocked'):
+        return
+    for bone in data.bones:
+        # Old versions always set both; a bone that is only hidden was hidden by the user.
+        if bone.hide_select and canonical_bone_name(bone.name) in {'LegC', 'ClavicleC'}:
+            bone.hide = bone.hide_select = False
+    data['sub_center_bones_unlocked'] = True
+
+
 def _ensure_ik_drivers_on_loaded_rigs():
     for obj in bpy.data.objects:
         if obj.type != 'ARMATURE' or 'sub_pin_owner' in obj:   # Pin in Place ghosts
             continue
+        _unlock_center_bones(obj)
         from .ik.ik_rig_upgrade import needs_update
         if needs_update(obj):
             continue
@@ -3878,10 +3900,6 @@ def _ensure_ik_drivers_on_loaded_rigs():
         upgrade_finger_curl(obj)
         if not (obj.data.get(ARMATURE_FLAG) or obj.data.get('sub_independent_ik')):
             continue
-        for bone in obj.data.bones:
-            if canonical_bone_name(bone.name) in {'LegC', 'ClavicleC'}:
-                bone.hide = True
-                bone.hide_select = True
         repair_foot_control_shapes(bpy.context, obj)
         if armature_has_ik(obj):
             if obj.data.get(ARMATURE_FLAG):

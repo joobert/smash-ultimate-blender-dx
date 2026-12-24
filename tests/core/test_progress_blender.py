@@ -12,6 +12,33 @@ from types import SimpleNamespace
 progress = importlib.import_module(MODULE + '.source.core.progress')
 Progress = progress.Progress
 
+# The bottom bar follows the outer operation even when the mouse badge is off.
+bars, hints = [], []
+row = SimpleNamespace(progress=lambda **kwargs: bars.append(kwargs))
+header = SimpleNamespace(layout=SimpleNamespace(row=lambda **kwargs: row,
+                                               label=lambda **kwargs: hints.append(kwargs['text'])))
+window = SimpleNamespace(as_pointer=lambda: -1)
+status_context = SimpleNamespace(window=window, region=SimpleNamespace(tag_redraw=lambda: None))
+for modal in (False, True):
+    with Progress(total=2, label='Batch', modal=modal, cursor_badge=False, cancellable=modal) as batch:
+        progress._Root.status_window = window
+        with Progress(label='Inner') as inner:
+            inner.set_fraction(0.5)
+            progress._draw_status_progress(header, status_context)
+            assert bars[-1] == dict(factor=0.25, type='BAR', text='Batch   25%   1 / 2')
+            assert hints == (['Esc to stop'] if modal else [])
+    assert progress._Root.status_window is None
+    progress._draw_status_progress(header, status_context)
+assert len(bars) == 2
+progress._clear_status_regions()
+
+# Closing a window invalidates its RNA handle before modal cleanup.
+from unittest.mock import Mock, patch
+progress._draw_status_progress(header, SimpleNamespace(window=None))
+with Progress(total=1, label='Closing') as closing:
+    progress._Root.status_window = SimpleNamespace(as_pointer=Mock(side_effect=ReferenceError))
+assert not progress.operation_in_progress() and progress._Root.status_window is None
+
 # Count and percentage for a flat batch.
 with Progress(total=40, label='Exporting') as batch:
     batch.update(11, 'a00wait1')
@@ -134,6 +161,44 @@ assert (out / 'progress_col.nutexb').is_file() and (out / 'progress_nor.nutexb')
 # Halfway after one of two textures, never going backwards.
 assert any(abs(value - 0.5) < 1e-9 for value in seen) and seen == sorted(seen), seen
 progress._Root.refresh = classmethod(real_refresh)
+
+# Cancel before any work, then cancel after the first light set has loaded.
+stage = importlib.import_module(MODULE + '.source.stage.render_folder')
+with tempfile.TemporaryDirectory() as directory:
+    light = Path(directory) / 'light'
+    light.mkdir()
+    for i in range(2):
+        (light / f'light{i}.nuanmb').touch()
+    op = SimpleNamespace(directory=directory, report=Mock())
+    steps = stage.SUB_OP_import_stage_render_folder.batch_steps(op, bpy.context)
+    next(steps)
+    progress._stack[0].request_cancel()
+    assert progress.finish_steps(steps) == {'CANCELLED'}
+    # Cancelling after only "missing" SHPC entries must also return CANCELLED.
+    steps = stage.SUB_OP_import_stage_render_folder.batch_steps(op, bpy.context)
+    next(steps)
+    next(steps)
+    progress._stack[0].request_cancel()
+    assert progress.finish_steps(steps) == {'CANCELLED'}
+    collection = object()
+    with patch.object(stage.light_nuanmb, 'import_stage_light', return_value=(collection, 1, 1)), patch.object(
+            stage.light_nuanmb, 'set_active_light_set') as activate:
+        steps = stage._import_steps(bpy.context, directory)
+        for _ in range(len(stage.SHPC_ROLES) + 2):
+            next(steps)
+        progress._stack[0].request_cancel()
+        report = progress.finish_steps(steps)
+        assert report[-1] == ('light/light0.nuanmb', 'loaded')
+        activate.assert_called_once_with(bpy.context, collection)
+assert not progress.operation_in_progress()
+
+# Non-cancellable BatchOperator steps ignore ESC presses rather than aborting.
+cancelled_op = Mock()
+batch_stub = SimpleNamespace(cancel=cancelled_op)
+with Progress(total=1, label='Locked', cancellable=False):
+    assert progress.BatchOperator.modal(batch_stub, bpy.context, SimpleNamespace(type='ESC', value='PRESS')) == {'RUNNING_MODAL'}
+    assert not cancelled_op.called
+    assert progress.operation_in_progress()
 
 print('PROGRESS PASSED')
 profile.cleanup()

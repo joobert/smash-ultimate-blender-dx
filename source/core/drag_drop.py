@@ -16,6 +16,7 @@ import bpy
 from bpy.props import CollectionProperty, StringProperty
 from bpy.types import FileHandler, Operator, OperatorFileListElement
 
+from .progress import BatchOperator, Progress
 from .drop_plan import DROP_EXTENSIONS, RAW_ANIM_SUFFIX, plan_drop
 
 _MODEL_FILE_NAME_PROPS = (
@@ -107,7 +108,7 @@ def _import_swing(operator, context, armature, path):
     setup_bone_meshes(operator, context, get_swing_mesh_master_collection(context, armature))
 
 
-class SUB_OP_drop_import(Operator):
+class SUB_OP_drop_import(BatchOperator, Operator):
     bl_idname = 'sub.drop_import'
     bl_label = 'Import Smash Files'
     bl_description = (
@@ -127,15 +128,25 @@ class SUB_OP_drop_import(Operator):
         context.window_manager.fileselect_add(self)
         return {'RUNNING_MODAL'}
 
-    def execute(self, context):
+    def batch_steps(self, context):
         paths = [os.path.join(self.directory, entry.name) for entry in self.files if entry.name]
         plan = plan_drop(paths)
         if plan.is_empty():
             self.report({'ERROR'}, 'No Smash files to import (models, .nuanmb, .rawanim, swing.prc, .shpcanim)')
             return {'CANCELLED'}
 
+        total = len(plan.model_folders) + bool(plan.swing_files) + len(plan.stage_lights) + len(plan.shpc_files)
+        if not total:
+            return (yield from self._import_plan(context, plan, None))
+        with Progress(context, total=total + bool(plan.animations), label='Importing files',
+                      modal=getattr(self, '_batch_timer', None) is not None, cancellable=True) as progress:
+            return (yield from self._import_plan(context, plan, progress))
+
+    def _import_plan(self, context, plan, progress):
+        index = 0
         done = []
         failed = 0
+        cancelled = False
         ssp = context.scene.sub_scene_properties
 
         if plan.model_folders or plan.swing_files or plan.stage_lights or plan.shpc_files:
@@ -143,6 +154,10 @@ class SUB_OP_drop_import(Operator):
 
         armatures = []
         for folder in plan.model_folders:
+            if not (yield from progress.before_item(index, os.path.basename(folder))):
+                cancelled = True
+                break
+            index += 1
             try:
                 armature = _import_model_folder(self, context, folder)
             except Exception as error:
@@ -155,71 +170,94 @@ class SUB_OP_drop_import(Operator):
         if armatures:
             done.append(_plural(len(armatures), 'model'))
 
-        target = _drop_target(context, armatures) if plan.needs_armature else None
-        if plan.needs_armature and target is None:
-            count = len(plan.animations) + len(plan.swing_files)
-            self.report({'ERROR'}, f'Select an armature to receive the dropped {_plural(count, "file")}')
-            failed += count
-        elif target is not None:
-            _make_active(context, target)
-
-            if plan.swing_files and target.type != 'ARMATURE':
-                self.report({'ERROR'}, 'swing.prc needs an armature, not a camera')
-                failed += len(plan.swing_files)
-            elif plan.swing_files:
-                # A second swing.prc would just replace the first one.
-                if len(plan.swing_files) > 1:
-                    self.report({'WARNING'}, f'Several swing.prc files dropped; using {plan.swing_files[-1]}')
-                try:
-                    _import_swing(self, context, target, plan.swing_files[-1])
-                    done.append(f"swing.prc on '{target.name}'")
-                except Exception as error:
-                    failed += 1
-                    self.report({'ERROR'}, f'swing.prc import failed: {error}')
+        if not cancelled and plan.needs_armature:
+            target = _drop_target(context, armatures)
+            if target is None:
+                count = len(plan.animations) + len(plan.swing_files)
+                self.report({'ERROR'}, f'Select an armature to receive the dropped {_plural(count, "file")}')
+                failed += count
+            else:
                 _make_active(context, target)
 
-            if plan.animations:
-                from ..anim.import_anim import import_animation_paths
-                imported, anim_failed = import_animation_paths(context, self, plan.animations)
-                failed += anim_failed
-                if imported:
-                    done.append(f"{_plural(imported, 'animation')} on '{target.name}'")
-                if target.type == 'ARMATURE':
-                    try:
-                        _show_animation_folders(context, target, plan.animations)
-                    except Exception as error:
-                        print(f'Drag and drop: could not update the animation browser: {error}')
+                if plan.swing_files and target.type != 'ARMATURE':
+                    self.report({'ERROR'}, 'swing.prc needs an armature, not a camera')
+                    failed += len(plan.swing_files)
+                elif plan.swing_files:
+                    if progress is not None and not (yield from progress.before_item(index, os.path.basename(plan.swing_files[-1]))):
+                        cancelled = True
+                    else:
+                        if progress is not None:
+                            index += 1
+                        # A second swing.prc would just replace the first one.
+                        if len(plan.swing_files) > 1:
+                            self.report({'WARNING'}, f'Several swing.prc files dropped; using {plan.swing_files[-1]}')
+                        try:
+                            _import_swing(self, context, target, plan.swing_files[-1])
+                            done.append(f"swing.prc on '{target.name}'")
+                        except Exception as error:
+                            failed += 1
+                            self.report({'ERROR'}, f'swing.prc import failed: {error}')
+                        _make_active(context, target)
 
-        for path in plan.stage_lights:
-            from ..stage.light_nuanmb import import_stage_light
-            try:
-                import_stage_light(context, path, context.scene.frame_start)
-                ssp.last_stage_light_dir = os.path.dirname(path)
-                done.append(f"stage light '{os.path.basename(path)}'")
-            except Exception as error:
-                failed += 1
-                self.report({'ERROR'}, f"Stage light import failed for '{os.path.basename(path)}': {error}")
+                if not cancelled and plan.animations:
+                    if progress:
+                        progress.update(index, 'Animations')
+                        index += 1
+                    from ..anim.import_anim import import_animation_steps
+                    imported, anim_failed = yield from import_animation_steps(context, self, plan.animations)
+                    failed += anim_failed
+                    if imported:
+                        done.append(f"{_plural(imported, 'animation')} on '{target.name}'")
+                    if imported + anim_failed < len(plan.animations):
+                        cancelled = True
+                    if target.type == 'ARMATURE':
+                        try:
+                            _show_animation_folders(context, target, plan.animations)
+                        except Exception as error:
+                            print(f'Drag and drop: could not update the animation browser: {error}')
 
-        for path in plan.shpc_files:
-            from ..stage.shpcanim import import_shpcanim
-            try:
-                import_shpcanim(context, path)
-                ssp.last_stage_shpc_dir = os.path.dirname(path)
-                done.append(f"SHPC '{os.path.basename(path)}'")
-            except Exception as error:
-                failed += 1
-                self.report({'ERROR'}, f"SHPC import failed for '{os.path.basename(path)}': {error}")
+        if not cancelled:
+            for path in plan.stage_lights:
+                if not (yield from progress.before_item(index, os.path.basename(path))):
+                    cancelled = True
+                    break
+                index += 1
+                from ..stage.light_nuanmb import import_stage_light
+                try:
+                    import_stage_light(context, path, context.scene.frame_start)
+                    ssp.last_stage_light_dir = os.path.dirname(path)
+                    done.append(f"stage light '{os.path.basename(path)}'")
+                except Exception as error:
+                    failed += 1
+                    self.report({'ERROR'}, f"Stage light import failed for '{os.path.basename(path)}': {error}")
+
+        if not cancelled:
+            for path in plan.shpc_files:
+                if not (yield from progress.before_item(index, os.path.basename(path))):
+                    cancelled = True
+                    break
+                index += 1
+                from ..stage.shpcanim import import_shpcanim
+                try:
+                    import_shpcanim(context, path)
+                    ssp.last_stage_shpc_dir = os.path.dirname(path)
+                    done.append(f"SHPC '{os.path.basename(path)}'")
+                except Exception as error:
+                    failed += 1
+                    self.report({'ERROR'}, f"SHPC import failed for '{os.path.basename(path)}': {error}")
 
         notes = []
+        if cancelled:
+            notes.append('cancelled')
         if failed:
             notes.append(f'{failed} failed')
         if plan.skipped:
             names = ', '.join(os.path.basename(p) for p in plan.skipped[:3])
             notes.append(f"skipped {names}{'…' if len(plan.skipped) > 3 else ''}")
-        message = 'Imported ' + ', '.join(done) if done else 'Nothing imported'
+        message = 'Imported ' + ', '.join(done) if done else ('Import cancelled' if cancelled else 'Nothing imported')
         if notes:
             message += ' (' + '; '.join(notes) + ')'
-        self.report({'WARNING'} if failed or plan.skipped or not done else {'INFO'}, message)
+        self.report({'WARNING'} if cancelled or failed or plan.skipped or not done else {'INFO'}, message)
         return {'FINISHED'} if done else {'CANCELLED'}
 
 

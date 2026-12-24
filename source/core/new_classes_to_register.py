@@ -14,11 +14,12 @@ import traceback
 import bpy
 
 from ... import source
-from ..model.tools import armature_rolls
+from ..model.tools import armature_rolls, rest_pose
 from . import blender_property_extensions
 
 classes = [
     armature_rolls.SUB_OT_set_armature_rolls,
+    rest_pose.SUB_OT_apply_pose_as_rest_pose,
     armature_rolls.SUB_OT_set_unmatched_rolls,
     armature_rolls.SUB_OT_clear_unmatched_rolls,
     source.model.import_model.SUB_PT_import_model,
@@ -30,7 +31,6 @@ classes = [
     source.model.import_model.SUB_OP_import_model,
     source.model.import_model.SUB_UL_model_import_list,
     source.model.import_model.SUB_OP_import_selected_model,
-    source.model.export_model.SUB_PT_export_model,
     source.model.export_model.SUB_OP_model_exporter,
     source.model.export_model.SUB_OP_vanilla_nusktb_selector,
     source.model.export_model.SUB_OP_vanilla_update_prc_selector,
@@ -69,8 +69,6 @@ classes = [
     source.anim.import_anim.SUB_OP_refresh_raw_animation_list,
     source.anim.import_anim.SUB_OP_import_selected_raw_anim,
     source.anim.import_anim.SUB_OP_import_all_raw_anims,
-    source.anim.import_anim.SUB_PT_raw_animations,
-    source.anim.export_anim.SUB_PT_export_anim,
     source.anim.export_anim.SUB_MT_animation_export_folders,
     source.anim.export_anim.SUB_OP_switch_animation_export_folder,
     source.anim.export_anim.SUB_OP_anim_export,
@@ -143,6 +141,7 @@ classes = [
     source.rig.facial.face_picker.SUB_PT_face_picker_window,
     source.rig.ik.apply_ik_animation.SUB_OP_apply_ik_animation_operator,
     source.anim.tools.rotate_animation.SUB_OP_rotate_animation,
+    source.anim.tools.clear_center_bones.SUB_OP_clear_center_bones,
     source.rig.ik.ik_influence_toggle.SUB_OP_toggle_ik_influence,
     source.anim.tools.hip_animation_transfer.SUB_OP_transfer_hip_animation,
     source.anim.tools.idle_pose_library.SUB_MT_idle_pose_folders,
@@ -212,7 +211,6 @@ classes = [
     source.model.material.reimport_materials.SUB_OP_reimport_materials,
     source.model.material.reimport_materials.SUB_OP_copy_materials_from_armature,
     source.model.tools.attribute_renamer.SUB_OP_rename_mesh_attributes,
-    source.model.tools.attribute_renamer.SUB_PT_attribute_renamer,
     source.model.tools.attribute_renamer.SUB_OP_rename_material_to_mesh,
     source.model.tools.attribute_renamer.SUB_OP_rename_texture_to_material,
     source.model.material.operators.SUB_OP_change_render_pass,

@@ -173,5 +173,5 @@ cc.remove_component(bpy.context, obj, c)
 assert not [p for p in obj.pose.bones if p.bone.get('sub_face_owner') == owner]
 assert all(n in obj.pose.bones for n in ('LidUpper', 'LidLower'))
 assert all(d.is_valid for d in obj.animation_data.drivers)
-assert rig._should_hide_bone('LegC') and rig._should_hide_bone('ClavicleC')
+assert not rig._should_hide_bone('LegC') and not rig._should_hide_bone('ClavicleC')
 print('FACIAL POSES, ORBIT, PRESETS AND SHAPES PASSED')

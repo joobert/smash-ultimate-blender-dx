@@ -886,26 +886,32 @@ def layers_summary(obj):
 
 
 def draw_layers_entry(layout, obj, context=None, *, expanded_prop='anim_layers_panel_expanded',
-                      show_tools=False, show_summary=False):
-    """Smash-panel inline collapsible section for Animation Layers."""
+                      show_tools=False, show_summary=False, flat=False):
+    """Smash-panel inline collapsible section for Animation Layers. ``flat``
+    draws the expanded contents with no box or header, for callers that
+    supply their own collapsible section."""
     info = detect()
     if info is None or not integration_setting():
         return None
     context = context or bpy.context
     ssp = getattr(getattr(context, 'scene', None), 'sub_scene_properties', None)
-    box = layout.box()
-    header = box.row()
-    expanded = bool(getattr(ssp, expanded_prop, True)) if ssp is not None else True
-    if ssp is not None and hasattr(ssp, expanded_prop):
-        header.prop(
-            ssp,
-            expanded_prop,
-            icon='TRIA_DOWN' if expanded else 'TRIA_RIGHT',
-            icon_only=True,
-            emboss=False,
-        )
-    title = layers_summary(obj) if (show_summary and not expanded) else 'Animation Layers'
-    header.label(text=title, icon='NLA')
+    if flat:
+        box = layout.column()
+        expanded = True
+    else:
+        box = layout.box()
+        header = box.row()
+        expanded = bool(getattr(ssp, expanded_prop, True)) if ssp is not None else True
+        if ssp is not None and hasattr(ssp, expanded_prop):
+            header.prop(
+                ssp,
+                expanded_prop,
+                icon='TRIA_DOWN' if expanded else 'TRIA_RIGHT',
+                icon_only=True,
+                emboss=False,
+            )
+        title = layers_summary(obj) if (show_summary and not expanded) else 'Animation Layers'
+        header.label(text=title, icon='NLA')
     if expanded:
         if untested_message(info):
             # The full text is printed to the console once; keep the panel short.
@@ -1037,7 +1043,7 @@ def _active_layer_tweak(obj):
             item['lock'] = lock
 
 
-def write_pose_to_active_layer(context, obj, frame_values, group_for=None):
+def write_pose_to_active_layer(context, obj, frame_values, group_for=None, *, strict=False):
     """Key absolute values into the active AL layer so the layers up to and
     including it combine to exactly those values.
 
@@ -1054,16 +1060,22 @@ def write_pose_to_active_layer(context, obj, frame_values, group_for=None):
     frame = (scene.frame_current, scene.frame_subframe)
     paths = {path for values in frame_values.values() for path in values}
     with paused(scene), _active_layer_tweak(obj):
+        if strict:
+            from ..fcurve_compat import writable_bake_curves
+            # Blender remaps layer values while keying. An offset measured on
+            # the flattened action cannot safely be subtracted in layer space.
+            for fc in writable_bake_curves(obj, paths).values():
+                if any(not mod.mute for mod in fc.modifiers):
+                    raise RuntimeError(f"Cannot bake modified layer channel {fc.data_path}")
         for number in sorted(frame_values):
-            scene.frame_set(int(number))
+            scene.frame_set(int(number // 1), subframe=number % 1)
             for path, values in frame_values[number].items():
                 _set_path(obj, path, values)
             for path in frame_values[number]:
                 group = group_for(path) if group_for else ''
-                if group:
-                    obj.keyframe_insert(path, frame=number, group=group)
-                else:
-                    obj.keyframe_insert(path, frame=number)
+                inserted = obj.keyframe_insert(path, frame=number, **({'group': group} if group else {}))
+                if strict and not inserted:
+                    raise RuntimeError(f"Cannot key {path} on frame {number}")
     scene.frame_set(frame[0], subframe=frame[1])
     conflicts = upper_layer_conflicts(obj, paths)
     if conflicts:
@@ -1079,7 +1091,7 @@ def _bone_group(path):
 
 
 @contextmanager
-def layer_edit_session(obj, context=None, frame_range=None):
+def layer_edit_session(obj, context=None, frame_range=None, *, strict=False, preserve_subframes=False):
     """Let a single-action tool edit a layered animation.
 
     Without layers this binds the action that drives the viewport and turns
@@ -1113,8 +1125,19 @@ def layer_edit_session(obj, context=None, frame_range=None):
                             group = fc.group.name if fc.group else _bone_group(fc.data_path)
                             channels.setdefault((fc.data_path, fc.array_index), group)
                 samples = {key: [] for key in channels}
-                for number in range(start, end + 1):
-                    scene.frame_set(number)
+                times = range(start, end + 1)
+                if strict:
+                    step = 4 if preserve_subframes else 1
+                    raw_times = {i / step for i in range(start * step, end * step + 1)}
+                    for action in stack_actions(obj, contributing_only=True):
+                        for fc in get_all_action_fcurves(action, 'OBJECT'):
+                            raw_times.update(k.co.x for k in fc.keyframe_points if start <= k.co.x <= end)
+                    times = []
+                    for t in sorted(raw_times):
+                        if not times or t - times[-1] > 0.011:
+                            times.append(t)
+                for number in times:
+                    scene.frame_set(int(number // 1), subframe=number % 1)
                     for (path, index), values in samples.items():
                         value = _resolve(obj, path)
                         if hasattr(value, '__len__') and not isinstance(value, str):
@@ -1156,7 +1179,7 @@ def layer_edit_session(obj, context=None, frame_range=None):
                         values = {-1: values.get(0, next(iter(values.values())))}
                     changes.setdefault(number, {})[path] = values
         # Snapshot restored: AL is back on the active layer; write the edits.
-        write_pose_to_active_layer(context, obj, changes, group_for=_bone_group)
+        write_pose_to_active_layer(context, obj, changes, group_for=_bone_group, strict=strict)
     finally:
         try:
             bpy.data.actions.remove(flat)

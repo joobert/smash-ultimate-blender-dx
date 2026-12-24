@@ -22,7 +22,8 @@ def has_exo_bones(obj):
     return bool(exo_bone_names(obj))
 
 
-def bake_exo_bones(context, obj, start, end, mute_constraints=True):
+def bake_exo_bones(context, obj, start, end, mute_constraints=True, *, strict=False, live_nla=False, strips=(),
+                   preserve_subframes=False):
     """Key the evaluated pose of every exo bone from ``start`` to ``end``.
 
     Returns the number of bone-frames keyed.
@@ -35,13 +36,18 @@ def bake_exo_bones(context, obj, start, end, mute_constraints=True):
     if not names:
         return 0
     scene = context.scene
-    original = scene.frame_current
-    writer = PoseKeyWriter(obj)
-    frames = range(int(start), int(end) + 1)
+    original = (scene.frame_current, scene.frame_subframe)
+    writer = PoseKeyWriter(obj, continuous_euler=strict)
+    from contextlib import nullcontext
+    from .ik.ik_channels import sample_times, set_sample_frame
+    session = nullcontext() if live_nla else anim_layers_compat.layer_edit_session(
+        obj, context, frame_range=(start, end), strict=strict, preserve_subframes=preserve_subframes)
     try:
-        with rig._disable_autokey(context), anim_layers_compat.layer_edit_session(obj, context):
+        with rig._disable_autokey(context), session:
+            step = 4 if preserve_subframes else 1
+            frames = sample_times(obj, start, end, strips=strips, step=step) if strict else range(int(start), int(end) + 1)
             for frame in frames:
-                scene.frame_set(frame)
+                set_sample_frame(scene, frame)
                 context.view_layer.update()
                 for name in names:
                     pb = obj.pose.bones[name]
@@ -50,9 +56,9 @@ def bake_exo_bones(context, obj, start, end, mute_constraints=True):
                     basis = obj.convert_space(
                         pose_bone=pb, matrix=pb.matrix, from_space='POSE', to_space='LOCAL')
                     writer.stash_matrix_basis(pb, frame, basis)
-            writer.flush()
+            writer.flush(strict=strict)
     finally:
-        scene.frame_set(original)
+        scene.frame_set(original[0], subframe=original[1])
     if mute_constraints:
         mute_exo_constraints(obj)
     context.view_layer.update()

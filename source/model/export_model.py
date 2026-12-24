@@ -30,109 +30,92 @@ from . import flip_prc
 from .material import material_inputs
 
 
-class SUB_PT_export_model(Panel):
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = 'Ultimate'
-    bl_label = 'Model Exporter'
-    bl_options = {'DEFAULT_CLOSED'}
+def draw_export_model_ui(layout, context):
+    ssp: SubSceneProperties = context.scene.sub_scene_properties
+    layout.use_property_split = False
 
-    @classmethod
-    def poll(cls, context):
-        return True
+    layout.row().label(text='Select an armature. The armature + its meshes will be exported')
+    layout.row().prop(ssp, 'model_export_arma', icon='ARMATURE_DATA')
+    if not ssp.model_export_arma:
+        return
+    if ssp.model_export_arma.name not in context.view_layer.objects.keys():
+        layout.row().label(text='Armature not in view layer!', icon='ERROR')
+        return
+    if '' == ssp.vanilla_nusktb:
+        layout.row().label(text='Select the vanilla .nusktb for the exporter to reference!')
+        row = layout.row()
+        row.alert = True
+        row.label(text='Character Mods need to do this!')
+        layout.row().label(text="If you know you don't need it then export anyways.")
+        layout.row().operator('sub.vanilla_nusktb_selector', icon='FILE', text='Select Vanilla Nusktb')
+        layout.row().operator('sub.model_exporter', icon='EXPORT', text='Export Model Files Anyways...')
+        return
 
+    if not os.path.isfile(ssp.vanilla_nusktb):
+        layout.row().label(text='Vanilla .nusktb file not found on disk', icon='ERROR')
+        layout.row().label(text=str(ssp.vanilla_nusktb))
+        layout.row().operator('sub.vanilla_nusktb_selector', icon='FILE', text='Select Vanilla Nusktb')
+        layout.row().operator('sub.model_exporter', icon='EXPORT', text='Export Model Files Anyways...')
+        return
 
-    def draw(self, context):
-        self.layout.use_property_decorate = False
-        ssp: SubSceneProperties = context.scene.sub_scene_properties
-        layout = self.layout
-        layout.use_property_split = False
-
-        layout.row().label(text='Select an armature. The armature + its meshes will be exported')
-        layout.row().prop(ssp, 'model_export_arma', icon='ARMATURE_DATA')
-        if not ssp.model_export_arma:
-            return
-        if ssp.model_export_arma.name not in context.view_layer.objects.keys():
-            layout.row().label(text='Armature not in view layer!', icon='ERROR')
-            return
-        if '' == ssp.vanilla_nusktb:
-            layout.row().label(text='Select the vanilla .nusktb for the exporter to reference!')
+    try:
+        new_bones, missing_bones = get_standard_bone_changes(ssp.model_export_arma, ssp.vanilla_nusktb)
+    except RuntimeError as exc:
+        layout.row().label(text='Could not read vanilla .nusktb', icon='ERROR')
+        layout.row().label(text=str(exc))
+        layout.row().operator('sub.vanilla_nusktb_selector', icon='FILE', text='Select Vanilla Nusktb')
+        layout.row().operator('sub.model_exporter', icon='EXPORT', text='Export Model Files Anyways...')
+        return
+    if any(len(s) > 0 for s in (new_bones, missing_bones)):
+        layout.row().label(text='Change in "Standard Bones" detected!')
+        if len(new_bones) > 0:
             row = layout.row()
-            row.alert = True
-            row.label(text='Character Mods need to do this!')
-            layout.row().label(text="If you know you don't need it then export anyways.")
-            layout.row().operator('sub.vanilla_nusktb_selector', icon='FILE', text='Select Vanilla Nusktb')
-            layout.row().operator('sub.model_exporter', icon='EXPORT', text='Export Model Files Anyways...')
-            return
+            row.label(text='New Bones')
+            if len(new_bones) > 5:
+                row.prop(ssp, 'model_export_show_all_new_bones')
+            box = layout.row().box()
+            for index, new_bone in enumerate(new_bones):
+                if index > 4 and not ssp.model_export_show_all_new_bones:
+                    box.row().label(text=f'Only showed 5. Total = {len(new_bones)}')
+                    break
+                box.row().label(text=f'{new_bone}', icon='BONE_DATA')
 
-        if not os.path.isfile(ssp.vanilla_nusktb):
-            layout.row().label(text='Vanilla .nusktb file not found on disk', icon='ERROR')
-            layout.row().label(text=str(ssp.vanilla_nusktb))
-            layout.row().operator('sub.vanilla_nusktb_selector', icon='FILE', text='Select Vanilla Nusktb')
-            layout.row().operator('sub.model_exporter', icon='EXPORT', text='Export Model Files Anyways...')
-            return
-
-        try:
-            new_bones, missing_bones = get_standard_bone_changes(ssp.model_export_arma, ssp.vanilla_nusktb)
-        except RuntimeError as exc:
-            layout.row().label(text='Could not read vanilla .nusktb', icon='ERROR')
-            layout.row().label(text=str(exc))
-            layout.row().operator('sub.vanilla_nusktb_selector', icon='FILE', text='Select Vanilla Nusktb')
-            layout.row().operator('sub.model_exporter', icon='EXPORT', text='Export Model Files Anyways...')
-            return
-        if any(len(s) > 0 for s in (new_bones, missing_bones)):
-            layout.row().label(text='Change in "Standard Bones" detected!')
-            if len(new_bones) > 0:
-                row = layout.row()
-                row.label(text='New Bones')
-                if len(new_bones) > 5:
-                    row.prop(ssp, 'model_export_show_all_new_bones')
-                box = layout.row().box()
-                for index, new_bone in enumerate(new_bones):
-                    if index > 4 and not ssp.model_export_show_all_new_bones:
-                        box.row().label(text=f'Only showed 5. Total = {len(new_bones)}')
-                        break
-                    box.row().label(text=f'{new_bone}', icon='BONE_DATA')
-
-            if len(missing_bones) > 0:
-                row = layout.row()
-                row.label(text='Missing Bones')
-                if len(missing_bones) > 5:
-                    row.prop(ssp, 'model_export_show_all_missing_bones')
-                box = layout.row().box()
-                for index, missing_bone in enumerate(missing_bones):
-                    if index > 4 and not ssp.model_export_show_all_missing_bones:
-                        box.row().label(text=f'Only showed 5. Total = {len(missing_bones)}')
-                        break
-                    box.row().label(text=f'{missing_bone}', icon='BONE_DATA')
-            layout.row().label(text='A new "update.prc" file is needed or the skeleton will glitch in game!')
-            layout.row().label(text='The new "update.prc" file does NOT go with the rest of the model files!')
-            layout.row().label(text='The new "update.prc" file goes in the motion folder!')
-            layout.row().label(text='example: fighter/demon/motion/body/c00/update.prc')
-            if '' == ssp.vanilla_update_prc:
-                layout.row().label(text='Please select the vanilla "update.prc" file to properly generate the new one.')
-                layout.row().operator('sub.vanilla_update_prc_selector', icon='FILE', text='Select Vanilla update.prc')
-            else:
-                layout.row().label(text=f'Selected reference update.prc: {ssp.vanilla_update_prc}')
-                layout.row().operator('sub.vanilla_update_prc_selector', icon='FILE', text='Re-Select Vanilla update.prc')
-        layout.row().label(text='flip.prc makes custom bones, FLIP meshes and L/R materials mirror when facing left.')
-        layout.row().label(text='The new "flip.prc" goes in the motion folder, next to update.prc.')
-        if '' == ssp.vanilla_flip_prc:
-            layout.row().label(text='Select the vanilla "flip.prc" to generate a new one.')
-            layout.row().operator('sub.vanilla_flip_prc_selector', icon='FILE', text='Select Vanilla flip.prc')
+        if len(missing_bones) > 0:
+            row = layout.row()
+            row.label(text='Missing Bones')
+            if len(missing_bones) > 5:
+                row.prop(ssp, 'model_export_show_all_missing_bones')
+            box = layout.row().box()
+            for index, missing_bone in enumerate(missing_bones):
+                if index > 4 and not ssp.model_export_show_all_missing_bones:
+                    box.row().label(text=f'Only showed 5. Total = {len(missing_bones)}')
+                    break
+                box.row().label(text=f'{missing_bone}', icon='BONE_DATA')
+        layout.row().label(text='A new "update.prc" file is needed or the skeleton will glitch in game!')
+        layout.row().label(text='The new "update.prc" file does NOT go with the rest of the model files!')
+        layout.row().label(text='The new "update.prc" file goes in the motion folder!')
+        layout.row().label(text='example: fighter/demon/motion/body/c00/update.prc')
+        if '' == ssp.vanilla_update_prc:
+            layout.row().label(text='Please select the vanilla "update.prc" file to properly generate the new one.')
+            layout.row().operator('sub.vanilla_update_prc_selector', icon='FILE', text='Select Vanilla update.prc')
         else:
-            layout.row().label(text=f'Selected reference flip.prc: {ssp.vanilla_flip_prc}')
-            layout.row().operator('sub.vanilla_flip_prc_selector', icon='FILE', text='Re-Select Vanilla flip.prc')
-            layout.row().prop(ssp, 'flip_prc_include_swing_bones')
-        layout.row().label(text='Selected reference .nusktb: ' + ssp.vanilla_nusktb)
-        layout.row().operator('sub.vanilla_nusktb_selector', icon='FILE', text='Re-Select Vanilla Nusktb')
+            layout.row().label(text=f'Selected reference update.prc: {ssp.vanilla_update_prc}')
+            layout.row().operator('sub.vanilla_update_prc_selector', icon='FILE', text='Re-Select Vanilla update.prc')
+    layout.row().label(text='flip.prc makes custom bones, FLIP meshes and L/R materials mirror when facing left.')
+    layout.row().label(text='The new "flip.prc" goes in the motion folder, next to update.prc.')
+    if '' == ssp.vanilla_flip_prc:
+        layout.row().label(text='Select the vanilla "flip.prc" to generate a new one.')
+        layout.row().operator('sub.vanilla_flip_prc_selector', icon='FILE', text='Select Vanilla flip.prc')
+    else:
+        layout.row().label(text=f'Selected reference flip.prc: {ssp.vanilla_flip_prc}')
+        layout.row().operator('sub.vanilla_flip_prc_selector', icon='FILE', text='Re-Select Vanilla flip.prc')
+        layout.row().prop(ssp, 'flip_prc_include_swing_bones')
+    layout.row().label(text='Selected reference .nusktb: ' + ssp.vanilla_nusktb)
+    layout.row().operator('sub.vanilla_nusktb_selector', icon='FILE', text='Re-Select Vanilla Nusktb')
 
-        layout.row().operator('sub.model_exporter', icon='EXPORT', text='Export Model Files to a Folder')
+    layout.row().operator('sub.model_exporter', icon='EXPORT', text='Export Model Files to a Folder')
 
-    def draw_header_preset(self, context):
-        from ..core.ui_help import draw_panel_help
-        draw_panel_help(self.layout, self)
-    
+
 def vanilla_reference_sibling(filepath, target):
     """Keep the fighter, body folder and costume when switching reference types."""
     path = Path(bpy.path.abspath(filepath))

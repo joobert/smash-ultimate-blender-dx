@@ -302,9 +302,21 @@ class SUB_OP_anim_rig_remove_ik(Operator):
     bake: bpy.props.BoolProperty(name="Bake first", default=True, options={"SKIP_SAVE"})
 
     limbs: bpy.props.EnumProperty(name="Limbs", items=(("BOTH", "All present IK", ""), ("LEGS", "Legs only", ""), ("ARMS", "Arms only", "")), default="BOTH")
+    preserve_subframes: bpy.props.BoolProperty(
+        name="Preserve Subframes",
+        description="Insert subframe keys for slow-motion, motion blur, or scaled NLA playback (slower; not needed for .nuanmb export)",
+        default=False,
+    )
 
     def invoke(self, context, event):
         return context.window_manager.invoke_props_dialog(self)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.prop(self, "bake")
+        layout.prop(self, "limbs")
+        if self.bake:
+            layout.prop(self, "preserve_subframes")
 
     @classmethod
     def poll(cls, context):
@@ -320,9 +332,14 @@ class SUB_OP_anim_rig_remove_ik(Operator):
             if self.bake:
                 with ProgressCursor(context, "Removing IK") as progress:
                     progress.update(0.15)
-                    apply_ik_animation.bake_and_clean_current_action(
-                        context, arm, remove_ik_rig=True, limbs=self.limbs
-                    )
+                    try:
+                        apply_ik_animation.bake_and_clean_current_action(
+                            context, arm, remove_ik_rig=True, limbs=self.limbs,
+                            preserve_subframes=self.preserve_subframes,
+                        )
+                    except RuntimeError as exc:
+                        self.report({'ERROR'}, str(exc))
+                        return {'CANCELLED'}
                     progress.update(1.0)
                 msg = "Baked and removed IK"
             elif arm.data.get("sub_independent_ik"):

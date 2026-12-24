@@ -74,6 +74,47 @@ _solid_preview_engaged = False
 _eye_preview_running = False
 
 
+def eye_look_status(arma):
+    """Where the armature is in the Eye Look workflow, for the panel's step rail.
+
+    ready:  EyeL/EyeR have a CustomVector31 to aim.
+    bones:  the BL_EyeLook control bones exist.
+    aimed:  the control bones have keyframes on the object's action.
+    baked:  the armature data's action holds EyeL/EyeR CustomVector31 keys.
+    """
+    status = {'ready': False, 'bones': False, 'aimed': False, 'baked': False}
+    if arma is None or getattr(arma, 'type', None) != 'ARMATURE':
+        return status
+    from ...anim.fcurve_compat import get_all_action_fcurves, is_eye_control_fcurve
+
+    sap = arma.data.sub_anim_properties
+    cv31_paths = set()
+    for track_index, track in enumerate(sap.mat_tracks):
+        if track.name not in EYE_TRACKS:
+            continue
+        prop_index = track.properties.find(CV31)
+        if prop_index >= 0:
+            status['ready'] = True
+            cv31_paths.add(f'sub_anim_properties.mat_tracks[{track_index}].properties[{prop_index}].custom_vector')
+    status['bones'] = has_eye_look_controls(arma)
+    if status['bones'] and arma.animation_data is not None:
+        status['aimed'] = any(
+            is_eye_control_fcurve(fc) for fc in get_all_action_fcurves(arma.animation_data.action)
+        )
+    data_anim = arma.data.animation_data
+    if cv31_paths and data_anim is not None and data_anim.action is not None:
+        status['baked'] = any(
+            fc.data_path in cv31_paths for fc in get_all_action_fcurves(data_anim.action, id_type='ARMATURE')
+        )
+    return status
+
+
+def _set_eye_look_step(context, step):
+    ssp = getattr(getattr(context, 'scene', None), 'sub_scene_properties', None)
+    if ssp is not None and hasattr(ssp, 'eye_look_step'):
+        ssp.eye_look_step = step
+
+
 def has_eye_look_controls(arma):
     if arma is None or getattr(arma, 'type', None) != 'ARMATURE':
         return False
@@ -118,14 +159,17 @@ def _resolve_eye_bool(arma, bone_name, fallback):
     return fallback if value is None else value
 
 
+def is_eye_material(mat):
+    return mat is not None and bool(re.match(r'^Eye[LR](?:$|[_.]|D)', mat.name))
+
+
 def eye_meshes(arma):
-    from ...model.export_model import trim_name
     found = []
     for child in arma.children_recursive:
         if child.type != 'MESH' or not child.material_slots:
             continue
         mat = child.material_slots[0].material
-        if mat is not None and re.match(r'^Eye[LR](?:$|[_.]|D)', trim_name(mat.name)):
+        if is_eye_material(mat):
             found.append(child)
     return found
 
@@ -1096,11 +1140,13 @@ _live_sync_running = False
 _shader_preview_engaged = False
 
 
-def _iter_view3d_shading():
+def _iter_view3d_shading(scene=None):
     wm = bpy.context.window_manager
     if wm is None:
         return
     for window in wm.windows:
+        if scene is not None and window.scene != scene:
+            continue
         screen = window.screen
         if screen is None:
             continue
@@ -1116,7 +1162,8 @@ def _iter_view3d_shading():
 
 
 def _solid_texture_viewport_open():
-    for shading in _iter_view3d_shading():
+    scene = getattr(bpy.context, 'scene', None)
+    for shading in _iter_view3d_shading(scene):
         if shading.type == 'SOLID' and getattr(shading, 'color_type', None) == 'TEXTURE':
             return True
     return False
@@ -1762,6 +1809,8 @@ def _ensure_uv_warp(mesh_obj, arma, side):
 
 
 def _ensure_eye_uv_warps(arma):
+    if not _solid_texture_viewport_open():
+        return False
     ssp = getattr(getattr(bpy.context, 'scene', None), 'sub_scene_properties', None)
     _configure_eye_uv_helpers(arma, ssp)
     any_ok = False
@@ -1769,7 +1818,7 @@ def _ensure_eye_uv_warps(arma):
     for mesh_obj in eye_meshes(arma):
         mat = mesh_obj.material_slots[0].material if mesh_obj.material_slots else None
         from ...model.material import solid_preview
-        if _solid_texture_viewport_open() and solid_preview.update_eye(mesh_obj, arma):
+        if solid_preview.update_eye(mesh_obj, arma):
             any_ok = True
             continue
         side = trim_name(mat.name) if mat else ''
@@ -3079,6 +3128,7 @@ class SUB_OT_setup_eye_cv31(Operator):
                 "Re-import the material for that eye so its value nodes exist"
             )
         self.report({'WARNING'} if missing_nodes else {'INFO'}, msg)
+        _set_eye_look_step(context, 'BONES')
         return {'FINISHED'}
 
 
@@ -3127,6 +3177,7 @@ class SUB_OT_add_eye_look_control(Operator):
             self.report({'ERROR'}, message)
             return {'CANCELLED'}
         self.report({'INFO'}, message + ". Move it in Pose Mode, then Bake Eye Look.")
+        _set_eye_look_step(context, 'AIM')
         return {'FINISHED'}
 
 

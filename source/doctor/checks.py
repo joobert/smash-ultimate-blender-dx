@@ -12,6 +12,7 @@ import os
 import re
 
 import bpy
+import numpy as np
 
 from mathutils import Matrix
 
@@ -204,8 +205,10 @@ def _action_key_frames(action):
 
     frames = []
     for fcurve in get_all_action_fcurves(action):
-        for keyframe in fcurve.keyframe_points:
-            frames.append(float(keyframe.co[0]))
+        points = fcurve.keyframe_points
+        if points:
+            # F-curve keys are time ordered. Only their bounds affect the check.
+            frames.extend((points[0].co.x, points[-1].co.x))
     return frames
 
 
@@ -932,12 +935,16 @@ def check_nan_transforms(scene):
     from ..anim.fcurve_compat import get_all_action_fcurves
 
     for owner, action in scene.actions:
+        yield action.name
         bad_curves = []
         for fcurve in get_all_action_fcurves(action):
-            for keyframe in fcurve.keyframe_points:
-                if not _is_finite(keyframe.co):
-                    bad_curves.append(f'{fcurve.data_path}[{fcurve.array_index}]')
-                    break
+            points = fcurve.keyframe_points
+            if not points:
+                continue
+            coords = np.empty(len(points) * 2, dtype=np.float32)
+            points.foreach_get('co', coords)
+            if not np.isfinite(coords).all():
+                bad_curves.append(f'{fcurve.data_path}[{fcurve.array_index}]')
         if bad_curves:
             results.append(DoctorResult(
                 check_id='nan_transforms',
@@ -949,7 +956,7 @@ def check_nan_transforms(scene):
                 sub_target=action.name,
                 blocking=True,
             ))
-    return results
+    yield from results
 
 
 @check(
@@ -1100,11 +1107,12 @@ def check_unbaked_bl_controls(scene):
 
     results = []
     if scene.armature is None:
-        return results
+        return
 
     pose_bone_names = {bone.name for bone in scene.armature.pose.bones}
 
     for owner, action in scene.actions:
+        yield action.name
         if owner.type != 'ARMATURE':
             continue
         animated_controls = set()
@@ -1162,7 +1170,43 @@ def check_unbaked_bl_controls(scene):
                 fix_is_safe=False,
                 payload={'armature': owner.name, 'action': action.name},
             ))
-    return results
+    yield from results
+
+
+@check(
+    'center_bone_keys',
+    'Animations that move LegC or ClavicleC',
+    'Moving these bones breaks how the game mirrors a fighter through flip.prc.',
+    scopes=(SCOPE_ANIM,),
+)
+def check_center_bone_keys(scene):
+    from ..anim.tools.clear_center_bones import displaced_center_bones
+
+    results = []
+    for owner, action in scene.actions:
+        yield action.name
+        if owner.type != 'ARMATURE':
+            continue
+        names = displaced_center_bones(owner, action)
+        if not names:
+            continue
+        results.append(DoctorResult(
+            check_id='center_bone_keys',
+            severity=WARNING,
+            message=f'"{action.name}" has keyframes that move {" and ".join(names)}.',
+            detail='These bones should stay at rest: moving them breaks how flip.prc mirrors the '
+                   'fighter. The fix removes their keys and re-keys their child bones so the pose '
+                   'stays the same. Export again afterwards.',
+            target_type=TARGET_ACTION,
+            target_name=owner.name,
+            sub_target=action.name,
+            fix_id='clear_center_bones',
+            fix_label='Remove Keyframes from "C" Bones',
+            # Re-keys the children on every frame, so it is never run unattended.
+            fix_is_safe=False,
+            payload={'armature': owner.name, 'action': action.name},
+        ))
+    yield from results
 
 
 @check(
@@ -1178,6 +1222,7 @@ def check_action_slots(scene):
     results = []
 
     for owner, action in scene.actions:
+        yield action.name
         if uses_legacy_action_fcurves(action):
             continue
 
@@ -1255,7 +1300,7 @@ def check_action_slots(scene):
                     fix_is_safe=True,
                     payload={'owner': owner.name, 'action': action.name},
                 ))
-    return results
+    yield from results
 
 
 @check(
@@ -1388,6 +1433,7 @@ def check_action_frame_range(scene):
     frame_end = scene.scene.frame_end
 
     for owner, action in scene.actions:
+        yield action.name
         frames = _action_key_frames(action)
         if not frames:
             results.append(DoctorResult(
@@ -1422,7 +1468,7 @@ def check_action_frame_range(scene):
                     'last': int(math.ceil(last)),
                 },
             ))
-    return results
+    yield from results
 
 
 def _image_has_no_data(image) -> bool:
@@ -2060,6 +2106,23 @@ def fix_clear_path(context, result):
         return False, 'That setting no longer exists.'
     setattr(ssp, prop_name, '')
     return True, f'Cleared the remembered path for "{prop_name}".'
+
+
+@fixer('clear_center_bones')
+def fix_clear_center_bones(context, result):
+    from ..anim.tools.clear_center_bones import clear_center_bones, describe_result
+
+    armature = _object_from(result, 'armature')
+    action = bpy.data.actions.get(result.payload['action'])
+    if action is None:
+        return False, 'That animation is no longer in the file.'
+    try:
+        cleared, shifted = clear_center_bones(context, armature, action)
+    except (RuntimeError, ValueError) as exc:
+        return False, str(exc)
+    if not cleared:
+        return True, f'"{action.name}" is already clean.'
+    return True, f'{action.name}: {describe_result(cleared, shifted)}'
 
 
 @fixer('bake_animation_rig')

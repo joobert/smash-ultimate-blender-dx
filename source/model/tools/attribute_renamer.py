@@ -1,37 +1,5 @@
 import bpy
-from bpy.types import Panel, Operator
-
-class SUB_PT_attribute_renamer(Panel):
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = 'Ultimate'
-    bl_label = 'Attribute Renamer'
-    bl_options = {'DEFAULT_CLOSED'}
-
-    @classmethod
-    def poll(cls, context):
-        modes = ['POSE', 'OBJECT']
-        return context.mode in modes
-
-    def draw(self, context):
-        self.layout.use_property_decorate = False
-        layout = self.layout
-        layout.use_property_split = False
-
-        # Each button gets its own row for individual spacing
-        row = layout.row()
-        row.operator("sub.rename_mesh_attributes")
-        
-        row = layout.row()
-        row.operator("sub.rename_material_to_mesh")
-        
-        row = layout.row()
-        row.operator("sub.rename_texture_to_material")
-
-    def draw_header_preset(self, context):
-        from ...core.ui_help import draw_panel_help
-        draw_panel_help(self.layout, self)
-
+from bpy.types import Operator
 
 class SUB_OP_rename_mesh_attributes(Operator):
     bl_idname = 'sub.rename_mesh_attributes'
@@ -131,7 +99,6 @@ class SUB_OP_rename_texture_to_material(Operator):
 
 # Register
 classes = (
-    SUB_PT_attribute_renamer,
     SUB_OP_rename_mesh_attributes,
     SUB_OP_rename_material_to_mesh,
     SUB_OP_rename_texture_to_material,

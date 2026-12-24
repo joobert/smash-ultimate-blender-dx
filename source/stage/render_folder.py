@@ -17,7 +17,7 @@ import bpy
 from bpy.props import StringProperty
 from bpy.types import Operator
 
-from ..core.progress import Progress
+from ..core.progress import BatchOperator, Progress, finish_steps
 from . import cubemap, light_nuanmb, render_param, shpcanim
 
 SHPC_ROLES = ("chara", "stage")
@@ -43,6 +43,10 @@ def _shpc_root_for(context, role):
 
 def import_render_folder(context, folder):
     """Load everything the folder has. Returns [(file name, "loaded" | "missing" | error text)]."""
+    return finish_steps(_import_steps(context, folder))
+
+
+def _import_steps(context, folder, modal=False):
     render = resolve_render_folder(folder)
     ssp = context.scene.sub_scene_properties
     lights = sorted((render / "light").glob("light*.nuanmb")) if (render / "light").is_dir() else []
@@ -53,18 +57,15 @@ def import_render_folder(context, folder):
     report = []
 
     steps = [*shpcs, *lights, cube, params, lut]
-    with Progress(context, total=len(steps), label="Importing stage render folder") as progress:
+    with Progress(context, total=len(steps), label="Importing stage render folder", modal=modal, cancellable=True) as progress:
         done = 0
-
-        def step(path):
-            nonlocal done
-            progress.update(done, path.name)
-            done += 1
 
         # SH grids first: their import widens the scene range, and the light sets
         # set the range they need afterwards.
         for path, role in zip(shpcs, SHPC_ROLES):
-            step(path)
+            if not (yield from progress.before_item(done, path.name)):
+                return report
+            done += 1
             if not path.is_file():
                 report.append((path.name, "missing"))
                 continue
@@ -77,7 +78,9 @@ def import_render_folder(context, folder):
 
         first = None
         for path in lights:
-            step(path)
+            if not (yield from progress.before_item(done, path.name)):
+                break
+            done += 1
             try:
                 collection, _count, _frames = light_nuanmb.import_stage_light(context, str(path), 1)
                 first = first or collection
@@ -88,8 +91,12 @@ def import_render_folder(context, folder):
             report.append(("light/", "missing"))
         if first is not None:
             light_nuanmb.set_active_light_set(context, first)
+        if progress.cancel_requested:
+            return report
 
-        step(cube)
+        if not (yield from progress.before_item(done, cube.name)):
+            return report
+        done += 1
         if cube.is_file():
             try:
                 cubemap.load_cubemap(context, cube)
@@ -99,7 +106,9 @@ def import_render_folder(context, folder):
         else:
             report.append((cube.name, "missing"))
 
-        step(params)
+        if not (yield from progress.before_item(done, params.name)):
+            return report
+        done += 1
         if params.is_file():
             try:
                 render_param.load_render_params(context, params)
@@ -109,7 +118,9 @@ def import_render_folder(context, folder):
         else:
             report.append((params.name, "missing"))
 
-        step(lut)
+        if not (yield from progress.before_item(done, lut.name)):
+            return report
+        done += 1
         cubemap.set_color_lut(context, lut if lut.is_file() else "")
         report.append(("../lut/" + lut.name, "loaded" if lut.is_file() else "missing"))
         progress.update(len(steps))
@@ -127,6 +138,10 @@ def _copy(source, destination):
 
 def export_render_folder(context, folder):
     """Write the scene's stage lighting into ``folder``. Returns [(file name, "copied" | "written")]."""
+    return finish_steps(_export_steps(context, folder))
+
+
+def _export_steps(context, folder, modal=False):
     out = Path(folder)
     ssp = context.scene.sub_scene_properties
     sets = light_nuanmb.light_set_collections()
@@ -140,13 +155,14 @@ def export_render_folder(context, folder):
     out.mkdir(parents=True, exist_ok=True)
     report = []
 
-    with Progress(context, total=total, label="Exporting stage render folder") as progress:
+    with Progress(context, total=total, label="Exporting stage render folder", modal=modal, cancellable=True) as progress:
         done = 0
         if sets:
             (out / "light").mkdir(exist_ok=True)
         for collection in sets:
             name = f"{light_nuanmb.light_set_name(collection)}.nuanmb"
-            progress.update(done, name)
+            if not (yield from progress.before_item(done, name)):
+                return report
             done += 1
             path = out / "light" / name
             source = collection.get("sub_stage_light_source") or ""
@@ -161,7 +177,8 @@ def export_render_folder(context, folder):
 
         for role, root in roots:
             name = f"{role}.shpcanim"
-            progress.update(done, name)
+            if not (yield from progress.before_item(done, name)):
+                return report
             done += 1
             path = out / name
             original = shpcanim.original_shpc_bytes(root)
@@ -173,7 +190,8 @@ def export_render_folder(context, folder):
                 report.append((name, "written"))
 
         if cube:
-            progress.update(done, "reflection_cubemap.nutexb")
+            if not (yield from progress.before_item(done, "reflection_cubemap.nutexb")):
+                return report
             done += 1
             if not Path(cube).is_file():
                 raise ValueError(f"Reflection cube map is missing: {cube}")
@@ -181,7 +199,8 @@ def export_render_folder(context, folder):
             report.append(("reflection_cubemap.nutexb", "copied"))
 
         if has_params:
-            progress.update(done, "render_param.prc")
+            if not (yield from progress.before_item(done, "render_param.prc")):
+                return report
             done += 1
             report.append(("render_param.prc", render_param.export_render_params(context, out / "render_param.prc")))
         progress.update(total)
@@ -207,17 +226,21 @@ class _FolderPicker:
         return {"RUNNING_MODAL"}
 
 
-class SUB_OP_import_stage_render_folder(Operator, _FolderPicker):
+class SUB_OP_import_stage_render_folder(BatchOperator, Operator, _FolderPicker):
     bl_idname = "sub.import_stage_render_folder"
     bl_label = "Import Render Folder"
     bl_description = "Load a stage's render/ folder: every light set, the reflection cube map, both SH grids, render_param.prc and the color grading LUT"
     bl_options = {"REGISTER", "UNDO"}
 
-    def execute(self, context):
+    def batch_steps(self, context):
         try:
-            report = import_render_folder(context, self.directory)
+            report = yield from _import_steps(context, self.directory, getattr(self, '_batch_timer', None) is not None)
         except Exception as error:
             self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        if not report or not any(status != "missing" for _name, status in report):
+            if report:
+                self.report({"WARNING"}, _summary(report)[0])
             return {"CANCELLED"}
         text, problems = _summary(report)
         for problem in problems:
@@ -226,17 +249,19 @@ class SUB_OP_import_stage_render_folder(Operator, _FolderPicker):
         return {"FINISHED"}
 
 
-class SUB_OP_export_stage_render_folder(Operator, _FolderPicker):
+class SUB_OP_export_stage_render_folder(BatchOperator, Operator, _FolderPicker):
     bl_idname = "sub.export_stage_render_folder"
     bl_label = "Export Render Folder"
     bl_description = "Write the stage lighting to a render/ folder. Unchanged files are copied byte-for-byte; the color grading LUT is never written"
     bl_options = {"REGISTER"}
 
-    def execute(self, context):
+    def batch_steps(self, context):
         try:
-            report = export_render_folder(context, self.directory)
+            report = yield from _export_steps(context, self.directory, getattr(self, '_batch_timer', None) is not None)
         except Exception as error:
             self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        if not report:
             return {"CANCELLED"}
         written = sum(1 for _name, status in report if status == "written")
         self.report({"INFO"}, f"{written} written, {len(report) - written} copied. " + _summary(report)[0])

@@ -98,8 +98,8 @@ The path preview includes intermediate bones. Existing chains cannot overlap.
 Adding another chain does not rematch or key previously created IK controls.
 The simpler Custom IK section also has selection-based detection and active-bone
 pickers. The Animation Rig recognizes the extra foot-roll, toe and custom IK
-controls for styling, selection tools and switching. LegC and ClavicleC are hidden
-and unselectable when building or restoring the Animation Rig.
+controls for styling, selection tools and switching. LegC and ClavicleC stay visible
+and selectable on the Animation Rig.
 
 With viewport gizmos enabled, selecting an Animation Rig IK controller shows a
 labeled wireframe **Switch FK** button inside its box. **Plant** and **Release** appear
@@ -195,7 +195,7 @@ Animation import matches finger sliders for shared motion and finger circles for
 individual joint motion. Both remain active regardless of which controls are
 shown. Match Custom Components to Animation also includes finger controls.
 
-Enable **Also Export Raw Animation** in Animation Exporter to write an unbaked
+Enable **Also Export Raw Animation** in Animation I/O → Export to write an unbaked
 `.rawanim` with single or batch regular exports. Fighter motion folders use the
 existing sibling `rawanims` folder convention. New raw files include controller
 bones, widgets, constraints, drivers, rig settings, both finger control modes,

@@ -59,7 +59,9 @@ with patch.object(upgrade, 'reveal_update_button') as reveal:
     reveal.assert_called_once()
 misc = next(cls for panel_id, cls in importlib.import_module(MODULE + '.source.core.panel_order')._iter_ultimate_panel_classes()
             if panel_id == upgrade.MISC_PANEL)
+bpy.context.scene.sub_scene_properties.ui_hub_tab = 'MODEL'
 upgrade.reveal_update_button(bpy.context)
+assert bpy.context.scene.sub_scene_properties.ui_hub_tab == 'PREP'
 assert 'DEFAULT_CLOSED' in misc.bl_options and misc.is_registered
 print('MISC. UPDATE BUTTON AND DISMISSED-POPUP REVEAL PASSED')
 scene.frame_set(7)

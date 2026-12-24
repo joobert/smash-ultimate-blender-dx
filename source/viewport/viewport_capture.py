@@ -731,6 +731,10 @@ class SUB_OP_gif_or_photo(Operator):
         layout.label(text="Temp file is deleted when Blender closes.")
 
     def execute(self, context):
+        from ..core.progress import operation_in_progress
+        if operation_in_progress():
+            self.report({'WARNING'}, 'Wait for the current operation to finish')
+            return {'CANCELLED'}
         if self.mode == "GIF":
             return self._begin_gif(context)
         return self._take_photo(context)
@@ -753,22 +757,8 @@ class SUB_OP_gif_or_photo(Operator):
         self.report({"INFO"}, "Photo copied to clipboard.")
         return {"FINISHED"}
 
-    def _gif_status(self, context, text):
-        workspace = getattr(context, "workspace", None)
-        if workspace is not None:
-            try:
-                workspace.status_text_set(text)
-            except Exception:
-                pass
-
-    def _gif_progress(self, context, completed, total):
-        total = max(1, int(total))
-        completed = max(0, int(completed))
-        try:
-            context.window_manager.progress_update(100.0 * completed / total)
-        except Exception:
-            pass
-        self._gif_status(context, f"Recording GIF: frame {completed} of {total}")
+    def _gif_progress(self, context, completed):
+        self._gif_badge.update(completed)
         area, _region = _find_view3d(context)
         if area is not None:
             area.tag_redraw()
@@ -803,16 +793,28 @@ class SUB_OP_gif_or_photo(Operator):
         self._gif_swing_active = live_physics.begin_capture(context)
 
         wm = context.window_manager
+        from ..core.progress import Progress
+        # Keep progress outside the captured viewport.
+        self._gif_badge = Progress(context, total=self._gif_total, label='Recording GIF',
+                                   modal=True, cancellable=True, cursor_badge=False)
+        self._gif_badge.__enter__()
         try:
-            wm.progress_begin(0, 100)
+            self._timer = wm.event_timer_add(0.01, window=context.window)
+            wm.modal_handler_add(self)
         except Exception:
-            pass
-        self._gif_status(context, f"Recording GIF: frame 0 of {self._gif_total}")
-        self._timer = wm.event_timer_add(0.01, window=context.window)
-        wm.modal_handler_add(self)
+            self.cancel(context)
+            raise
         return {"RUNNING_MODAL"}
 
+    def cancel(self, context):
+        if getattr(self, '_gif_badge', None) is not None:
+            self._cancel_gif(context)
+
     def _stop_gif_timer(self, context):
+        if getattr(self, '_gif_badge', None) is not None:
+            self._gif_badge.__exit__(None, None, None)
+            self._gif_badge = None
+
         if getattr(self, "_gif_swing_active", False):
             from ..swing import live_physics
             live_physics.end_capture()
@@ -824,11 +826,6 @@ class SUB_OP_gif_or_photo(Operator):
             except Exception:
                 pass
             self._timer = None
-        try:
-            context.window_manager.progress_end()
-        except Exception:
-            pass
-        self._gif_status(context, None)
 
     def _restore_after_gif(self, context):
         from . import smash_viewport
@@ -920,7 +917,7 @@ class SUB_OP_gif_or_photo(Operator):
             scene.frame_set(target)
             self._gif_last_frame = target
             context.view_layer.update()
-            self._gif_progress(context, self._gif_completed + 1, self._gif_total)
+            self._gif_progress(context, self._gif_completed + 1)
             captured = capture_rgba(
                 context,
                 restore=False,

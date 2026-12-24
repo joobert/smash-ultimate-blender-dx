@@ -5,6 +5,7 @@ import logging
 import mathutils
 
 from ..fcurve_compat import get_fcurves, get_all_action_fcurves, new_fcurve, find_fcurve, remove_fcurve, collect_actions_for_armatures
+from ...core.progress import BatchOperator, Progress
 from ...core.blender_compat import is_armature_bone_selected, is_pose_bone_selected, assign_action
 from .anim_flip import (
     collect_unchecked_custom_mirror_bones,
@@ -849,7 +850,7 @@ class SUB_OT_mirror_action(Operator):
         return {'FINISHED'}
 
 
-class SUB_OT_mirror_all_actions(Operator):
+class SUB_OT_mirror_all_actions(BatchOperator, Operator):
     """Mirror every loaded animation on the active armature"""
     bl_description = 'Mirror every loaded animation on the active armature'
     bl_idname = "sub.mirror_all_actions"
@@ -945,11 +946,11 @@ class SUB_OT_mirror_all_actions(Operator):
             else:
                 layout.label(text="Select pose bones first", icon='ERROR')
 
-    def execute(self, context):
+    def batch_steps(self, context):
         # Mirrors each action in place; Animation Layers stays on (paused).
         from ..layers import anim_layers_compat
         with anim_layers_compat.plain_action_mode(context.object, context):
-            return self._execute(context)
+            return (yield from self._execute(context))
 
     def _execute(self, context):
         armature = context.object
@@ -978,8 +979,8 @@ class SUB_OT_mirror_all_actions(Operator):
         armature.select_set(True)
 
         total_actions = len(actions)
-        from ...core.progress import Progress
-        badge = Progress(context, total=total_actions, label='Mirroring', cancellable=True)
+        badge = Progress(context, total=total_actions, label='Mirroring', cancellable=True,
+                         modal=getattr(self, '_batch_timer', None) is not None)
         badge.__enter__()
 
         processed = 0
@@ -988,10 +989,9 @@ class SUB_OT_mirror_all_actions(Operator):
         try:
             for action_index, action in enumerate(actions):
                 # Esc stops between animations; the ones already mirrored stay mirrored.
-                if badge.cancel_requested:
+                if not (yield from badge.before_item(action_index, action.name)):
                     cancelled_at = action_index
                     break
-                badge.update(action_index, action.name)
                 assign_action(armature.animation_data, action)
                 success = apply_mirror_to_action(
                     context,

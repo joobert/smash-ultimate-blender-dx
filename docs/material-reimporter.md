@@ -1,18 +1,18 @@
 # Material Re-Importer
 
-Open **3D Viewport → Sidebar (N) → Ultimate → Material Re-Importer**.
-Choose the destination in **Select an Armature**. This panel can reload
+Open **3D Viewport → Sidebar (N) → Ultimate → Model → Materials & Renamer**.
+Choose the destination in **Target**. This panel can reload
 material definitions from disk or reuse materials from another armature.
 Save a copy before replacing edited material assignments.
 
 ## Reload from a model folder
 
-1. Choose **Select folder w/ .NUMATB & textures** and select the folder holding
+1. In the **Re-Import** tab, choose **Select .numatb & Textures Folder** and select the folder holding
    the material definitions and their textures.
 2. Check the displayed `.numatb` filename. If there is one candidate it is used;
    with several candidates, `model.numatb` is preferred. Otherwise the selected
-   candidate is not guaranteed, so use **Re-select .numatb** to choose explicitly.
-3. Click **Re-Import materials**. The importer builds materials from that file
+   candidate is not guaranteed, so use the **.numatb** button to choose explicitly.
+3. Click **Re-Import Materials**. The importer builds materials from that file
    and replaces matching material slots on mesh objects directly parented to
    the chosen armature.
 4. Inspect the meshes and material values before exporting the model.
@@ -30,9 +30,9 @@ or write a model export.
 
 ## Copy from another armature
 
-1. Keep the destination in **Select an Armature** and choose the source under
-   **Copy materials from different armature**.
-2. Click **Copy Materials**. Mesh names are matched using the model exporter's
+1. Keep the destination in **Target**, open the **Copy** tab, and choose the
+   **Source** armature.
+2. Click **Copy Materials to Target**. Mesh names are matched using the model exporter's
    name trimming. Ambiguous source names and meshes with no usable source
    materials are skipped with a warning.
 3. Check multi-material meshes. Valid destination face material indices are

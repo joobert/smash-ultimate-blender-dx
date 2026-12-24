@@ -3,7 +3,6 @@ import bpy
 import mathutils
 import re
 import collections
-import time
 import numpy as np
 import cProfile
 import pstats
@@ -18,7 +17,8 @@ from bpy.types import Operator, Panel, Menu
 from mathutils import Matrix, Quaternion, Vector
 from ..core.import_paths import walk_import_folders
 from ..model.import_model import get_blender_transform
-from ..core.blender_compat import assign_action, draw_progress, ensure_action_slot
+from ..core.blender_compat import assign_action, ensure_action_slot
+from ..core.progress import BatchOperator, Progress, finish_steps
 from ..core.addon_preferences import format_animation_name_on_import
 from contextlib import contextmanager
 from .fcurve_compat import (
@@ -426,8 +426,12 @@ def import_animation_paths(context, operator, filepaths, succeeded=None):
 
     ``succeeded``, when given, receives the resolved path of every file that
     imported successfully."""
+    return finish_steps(import_animation_steps(context, operator, filepaths, succeeded))
+
+
+def import_animation_steps(context, operator, filepaths, succeeded=None, *, raw=False, ordered=False):
     supported = ('.nuanmb', RAW_ANIM_EXTENSION)
-    paths = sorted(
+    paths = list(map(Path, filepaths)) if ordered else sorted(
         {
             Path(filepath).resolve()
             for filepath in filepaths
@@ -440,25 +444,24 @@ def import_animation_paths(context, operator, filepaths, succeeded=None):
         return 0, 0
 
     ssp = context.scene.sub_scene_properties
-    obj = context.object
-    include_transform = ssp.anim_include_transform
-    include_material = ssp.anim_include_material
-    include_visibility = ssp.anim_include_visibility
+    obj = context.active_object if raw else context.object
+    include_transform = raw or ssp.anim_include_transform
+    include_material = not raw and ssp.anim_include_material
+    include_visibility = not raw and ssp.anim_include_visibility
     old_auto_key = context.scene.tool_settings.use_keyframe_insert_auto
-    old_mode = context.mode
+    old_mode = obj.mode if obj is not None else 'OBJECT'
     imported = 0
     failed = 0
     context.scene.tool_settings.use_keyframe_insert_auto = False
-    from ..core.progress import Progress
-    progress = Progress(context, total=len(paths), label='Importing animations', cancellable=True)
+    progress = Progress(context, total=len(paths), label='Importing animations', cancellable=True,
+                        modal=getattr(operator, '_batch_timer', None) is not None)
     progress.__enter__()
     try:
         with _importing_anim_scope():
             for index, path in enumerate(paths):
-                if progress.cancel_requested:
+                if not (yield from progress.before_item(index, path.name)):
                     operator.report({'WARNING'}, f'Cancelled at {index}/{len(paths)}; animations already imported are kept.')
                     break
-                progress.update(index, path.name)
                 if not path.is_file():
                     operator.report({'WARNING'}, f'Animation file not found: {path}')
                     failed += 1
@@ -475,7 +478,8 @@ def import_animation_paths(context, operator, filepaths, succeeded=None):
                         1,
                     ):
                         imported += 1
-                        ssp.last_anim_import_dir = str(path.parent)
+                        if not raw:
+                            ssp.last_anim_import_dir = str(path.parent)
                         if succeeded is not None:
                             succeeded.append(path)
                     else:
@@ -483,10 +487,12 @@ def import_animation_paths(context, operator, filepaths, succeeded=None):
                 except Exception as exc:
                     failed += 1
                     operator.report({'ERROR'}, f"Failed to import '{path.name}': {exc}")
+            if not progress.cancel_requested:
+                progress.update(len(paths))
     finally:
         progress.__exit__(None, None, None)
         context.scene.tool_settings.use_keyframe_insert_auto = old_auto_key
-        if obj.type == 'ARMATURE' and context.mode != old_mode:
+        if obj is not None and obj.type == 'ARMATURE' and obj.mode != old_mode:
             try:
                 bpy.ops.object.mode_set(mode=old_mode, toggle=False)
             except Exception:
@@ -605,7 +611,7 @@ class SUB_UL_raw_animation_import_list(bpy.types.UIList):
             layout.alignment = 'CENTER'
             layout.label(text=item.name)
 
-class SUB_OP_import_all_animations(bpy.types.Operator):
+class SUB_OP_import_all_animations(BatchOperator, bpy.types.Operator):
     bl_description = 'Import every animation from the selected animation folder as Blender actions'
     bl_idname = 'sub.import_all_animations'
     bl_label = 'Import All Animations'
@@ -633,227 +639,34 @@ class SUB_OP_import_all_animations(bpy.types.Operator):
         ssp = context.scene.sub_scene_properties
         return len(ssp.animation_import_files) > 0
     
-    # Progress tracking properties
-    progress: bpy.props.FloatProperty(default=0.0, min=0.0, max=1.0)
-    progress_text: bpy.props.StringProperty(default="")
-    is_importing: bpy.props.BoolProperty(default=False)
-    current_animation_index: bpy.props.IntProperty(default=0)
-    imported_count: bpy.props.IntProperty(default=0)
-    
     def invoke(self, context, event):
-        ssp = context.scene.sub_scene_properties
-        anim_count = len(ssp.animation_import_files)
-        self.progress = 0.0
-        self.progress_text = f"Ready to import {anim_count} animations"
-        self.is_importing = False
-        self.current_animation_index = 0
-        self.imported_count = 0
         return context.window_manager.invoke_props_dialog(self, width=450)
-    
+
     def draw(self, context):
-        layout = self.layout
         ssp = context.scene.sub_scene_properties
-        anim_count = len(ssp.animation_import_files)
-        
-        if not self.is_importing:
-            # Confirmation phase
-            layout.label(text=f"Choose what to import ({anim_count} found):")
-            layout.prop(self, "import_mode", expand=True)
-            if self.import_mode == 'FROM_SELECTED' and 0 <= ssp.animation_import_files_index < anim_count:
-                sel_name = ssp.animation_import_files[ssp.animation_import_files_index].name
-                layout.label(text=f"Starting from: {sel_name}")
+        items = ssp.animation_import_files
+        self.layout.label(text=f"Choose what to import ({len(items)} found):")
+        self.layout.prop(self, "import_mode", expand=True)
+        index = ssp.animation_import_files_index
+        if self.import_mode == 'FROM_SELECTED' and 0 <= index < len(items):
+            self.layout.label(text=f"Starting from: {items[index].name}")
+
+    def batch_steps(self, context):
+        ssp = context.scene.sub_scene_properties
+        items = ssp.animation_import_files
+        if self.import_mode == 'FROM_SELECTED' and items:
+            start = max(0, min(ssp.animation_import_files_index, len(items) - 1))
         else:
-            # Progress phase
-            layout.label(text=self.progress_text)
-            draw_progress(layout, self.progress)
-            layout.label(text=f"Imported: {self.imported_count}/{anim_count}")
-            
-    def modal(self, context, event):
-        if event.type == 'TIMER':
-            # Check if we're still importing to prevent multiple calls
-            if self.is_importing:
-                self.import_next_animation(context)
-                return {'RUNNING_MODAL'}
-            else:
-                # Import is finished, clean up and exit
-                return {'FINISHED'}
-        elif event.type == 'ESC':
-            # Cancel the import process
-            self.cancel_import(context)
-            return {'FINISHED'}
-        return {'PASS_THROUGH'}
-            
-    def execute(self, context):
-        if not self.is_importing:
-            # Start the import process
-            self.is_importing = True
-            self.imported_count = 0
-            
-            # Setup for modal operation
-            ssp = context.scene.sub_scene_properties
-            
-            # Use scene properties instead of operator properties
-            self.include_transform = ssp.anim_include_transform
-            self.include_material = ssp.anim_include_material  
-            self.include_visibility = ssp.anim_include_visibility
-            self.first_frame = 1
-            # Determine starting index
-            total_animations = len(ssp.animation_import_files)
-            if self.import_mode == 'FROM_SELECTED' and total_animations > 0:
-                start_index = max(0, min(ssp.animation_import_files_index, total_animations - 1))
-            else:
-                start_index = 0
-            self.current_animation_index = start_index
-            
-            # Save current auto-keyframe setting and disable it
-            self.use_keyframe_insert_auto = context.scene.tool_settings.use_keyframe_insert_auto
-            context.scene.tool_settings.use_keyframe_insert_auto = False
-            
-            # Set to pose mode if needed
-            self.old_mode = context.mode
-            obj = context.object
-            if obj.type == 'ARMATURE' and self.old_mode != 'POSE':
-                bpy.ops.object.mode_set(mode='POSE', toggle=False)
-            
-            from ..core.progress import Progress
-            self._badge = Progress(context, total=max(1, total_animations - start_index),
-                                   label='Importing animations', cancellable=True)
-            self._badge_start = start_index
-            self._badge.__enter__()
+            start = 0
+        paths = [item.path for item in items][start:]
+        imported, failed = yield from import_animation_steps(context, self, paths, ordered=True)
+        cancelled = imported + failed < len(paths)
+        if not cancelled:
+            self.report({'WARNING'} if failed else {'INFO'}, f"Imported {imported}/{len(paths)} animations")
+        return {'FINISHED'} if imported else {'CANCELLED'}
 
-            # Start timer for processing animations (short interval avoids 100ms idle gaps per clip)
-            self._timer = context.window_manager.event_timer_add(0.005, window=context.window)
-            context.window_manager.modal_handler_add(self)
-            return {'RUNNING_MODAL'}
-        else:
-            return {'FINISHED'}
-    
-    def import_next_animation(self, context):
-        ssp = context.scene.sub_scene_properties
-        total_animations = len(ssp.animation_import_files)
-        
-        if self.current_animation_index >= total_animations:
-            # Import complete - only finish if we're still importing
-            if self.is_importing:
-                self.finish_import(context)
-            return
-        
-        # Import a small time-bounded slice per timer tick so fast clips don't stall on UI redraws.
-        deadline = time.perf_counter() + 0.05
-        obj = context.object
-        badge = getattr(self, '_badge', None)
-        with _importing_anim_scope():
-            while self.current_animation_index < total_animations:
-                anim_item = ssp.animation_import_files[self.current_animation_index]
-                self.progress_text = f"Importing: {anim_item.name}"
-                self.progress = self.current_animation_index / total_animations
-                if badge is not None:
-                    badge.update(self.current_animation_index - self._badge_start, anim_item.name)
 
-                if not Path(anim_item.path).exists():
-                    self.report({"WARNING"}, f"Animation file not found: {anim_item.path}")
-                else:
-                    try:
-                        import_animation_file(
-                            context,
-                            self,
-                            obj,
-                            anim_item.path,
-                            self.include_transform,
-                            self.include_material,
-                            self.include_visibility,
-                            self.first_frame,
-                        )
-                        self.imported_count += 1
-                    except Exception as e:
-                        self.report({"ERROR"}, f"Failed to import animation '{anim_item.name}': {str(e)}")
-
-                self.current_animation_index += 1
-                if time.perf_counter() >= deadline:
-                    break
-
-        # Force UI update once per slice
-        for area in context.screen.areas:
-            area.tag_redraw()
-        if self.current_animation_index >= total_animations and self.is_importing:
-            try:
-                from . import motion_list_ui
-                motion_list_ui.auto_sync_active_action(context)
-            except Exception:
-                pass
-            try:
-                from . import anim_preview_objects
-                anim_preview_objects.sync_scene(context)
-            except Exception:
-                import traceback
-                traceback.print_exc()
-            self.finish_import(context)
-    
-    def _end_badge(self):
-        badge = getattr(self, '_badge', None)
-        if badge is not None:
-            badge.__exit__(None, None, None)
-            self._badge = None
-
-    def cancel_import(self, context):
-        self._end_badge()
-        # Clean up
-        if hasattr(self, '_timer'):
-            context.window_manager.event_timer_remove(self._timer)
-            delattr(self, '_timer')
-        
-        # Restore original mode
-        obj = context.object
-        if obj.type == 'ARMATURE' and self.old_mode != 'POSE':
-            bpy.ops.object.mode_set(mode=self.old_mode, toggle=False)
-        
-        # Restore auto-keyframe setting
-        context.scene.tool_settings.use_keyframe_insert_auto = self.use_keyframe_insert_auto
-        
-        # Mark as finished to prevent multiple reports
-        self.is_importing = False
-        
-        # Report cancellation
-        ssp = context.scene.sub_scene_properties
-        total_animations = len(ssp.animation_import_files)
-        self.report({"WARNING"}, f"Bulk import cancelled. Imported {self.imported_count}/{total_animations} animations")
-        
-        # Force UI update
-        for area in context.screen.areas:
-            area.tag_redraw()
-    
-    def finish_import(self, context):
-        self._end_badge()
-        # Clean up
-        if hasattr(self, '_timer'):
-            context.window_manager.event_timer_remove(self._timer)
-            delattr(self, '_timer')
-        
-        # Restore original mode
-        obj = context.object
-        if obj.type == 'ARMATURE' and self.old_mode != 'POSE':
-            bpy.ops.object.mode_set(mode=self.old_mode, toggle=False)
-        
-        # Restore auto-keyframe setting
-        context.scene.tool_settings.use_keyframe_insert_auto = self.use_keyframe_insert_auto
-        
-        # Final progress update
-        ssp = context.scene.sub_scene_properties
-        total_animations = len(ssp.animation_import_files)
-        self.progress = 1.0
-        self.progress_text = f"Complete! Imported {self.imported_count}/{total_animations} animations"
-        
-        # Force final UI update
-        for area in context.screen.areas:
-            area.tag_redraw()
-        
-        # Mark as finished to prevent multiple reports
-        self.is_importing = False
-        
-        self.report({"INFO"}, f"Successfully imported {self.imported_count}/{total_animations} animations")
-        return {'FINISHED'}
-
-class SUB_OP_import_selected_anim(bpy.types.Operator):
+class SUB_OP_import_selected_anim(BatchOperator, bpy.types.Operator):
     bl_idname = 'sub.import_selected_anim'
     bl_label = 'Import Selected Animations'
     bl_description = 'Import every animation selected in the folder list'
@@ -896,11 +709,11 @@ class SUB_OP_import_selected_anim(bpy.types.Operator):
         ssp = context.scene.sub_scene_properties
         return any(item.selected for item in ssp.animation_import_files)
     
-    def execute(self, context):
+    def batch_steps(self, context):
         ssp = context.scene.sub_scene_properties
         paths = [item.path for item in ssp.animation_import_files if item.selected]
         succeeded = []
-        imported, failed = import_animation_paths(context, self, paths, succeeded)
+        imported, failed = yield from import_animation_steps(context, self, paths, succeeded)
         # Deselect what imported; anything that failed stays selected to retry.
         done = set(succeeded)
         for item in ssp.animation_import_files:
@@ -908,10 +721,11 @@ class SUB_OP_import_selected_anim(bpy.types.Operator):
                 item.selected = False
         if imported == 0:
             return {'CANCELLED'}
-        message = f'Imported {imported} selected animation(s)'
-        if failed:
-            message += f'; {failed} failed'
-        self.report({'WARNING'} if failed else {'INFO'}, message)
+        if imported + failed >= len(paths):
+            message = f'Imported {imported} selected animation(s)'
+            if failed:
+                message += f'; {failed} failed'
+            self.report({'WARNING'} if failed else {'INFO'}, message)
         return {'FINISHED'}
 
 
@@ -1051,7 +865,7 @@ class SUB_OP_import_selected_raw_anim(Operator):
         return {'FINISHED'}
 
 
-class SUB_OP_import_all_raw_anims(Operator):
+class SUB_OP_import_all_raw_anims(BatchOperator, Operator):
     bl_description = 'Import all raw animations from the chosen folder onto the selected armature'
     bl_idname = 'sub.import_all_raw_anims'
     bl_label = 'Import All Raw Animations'
@@ -1065,26 +879,13 @@ class SUB_OP_import_all_raw_anims(Operator):
         ssp = context.scene.sub_scene_properties
         return len(ssp.raw_animation_import_files) > 0
 
-    def execute(self, context):
+    def batch_steps(self, context):
         ssp = context.scene.sub_scene_properties
-        obj = context.active_object
-        use_keyframe_insert_auto = context.scene.tool_settings.use_keyframe_insert_auto
-        context.scene.tool_settings.use_keyframe_insert_auto = False
-
-        imported_count = 0
-        for anim_item in ssp.raw_animation_import_files:
-            if not Path(anim_item.path).exists():
-                self.report({'WARNING'}, f"Raw animation file not found: {anim_item.path}")
-                continue
-            try:
-                import_animation_file(context, self, obj, anim_item.path, True, False, False, 1)
-                imported_count += 1
-            except Exception as exc:
-                self.report({'ERROR'}, f"Failed to import raw animation '{anim_item.name}': {exc}")
-
-        context.scene.tool_settings.use_keyframe_insert_auto = use_keyframe_insert_auto
-        self.report({'INFO'}, f"Imported {imported_count}/{len(ssp.raw_animation_import_files)} raw animations")
-        return {'FINISHED'}
+        paths = [item.path for item in ssp.raw_animation_import_files]
+        imported, failed = yield from import_animation_steps(context, self, paths, raw=True, ordered=True)
+        if imported + failed >= len(paths):
+            self.report({'WARNING'} if failed else {'INFO'}, f"Imported {imported}/{len(paths)} raw animations")
+        return {'FINISHED'} if imported else {'CANCELLED'}
 
 
 def _import_data_overlay(context, filepath, start_frame):
@@ -1131,7 +932,7 @@ class SUB_OP_import_animation_data_layer(Operator, ImportHelper):
         return {'FINISHED'}
 
 
-class SUB_OP_import_selected_data_overlays(Operator):
+class SUB_OP_import_selected_data_overlays(BatchOperator, Operator):
     bl_idname = 'sub.import_selected_data_overlays'
     bl_label = 'Import Selected as Layers'
     bl_description = 'Add each checked file as a separate material and visibility layer at the chosen frame'
@@ -1141,23 +942,34 @@ class SUB_OP_import_selected_data_overlays(Operator):
     def poll(cls, context):
         return SUB_OP_import_animation_data_layer.poll(context)
 
-    def execute(self, context):
+    def batch_steps(self, context):
         browser = animation_browser(context, True)
         imported = 0
         errors = []
-        for item in browser.animation_import_files:
-            if item.selected:
+        items = [(item.name, item.path) for item in browser.animation_import_files if item.selected]
+        cancelled = False
+        with Progress(context, total=len(items), label='Importing overlays', cancellable=True,
+                      modal=getattr(self, '_batch_timer', None) is not None) as progress:
+            for index, (name, path) in enumerate(items):
+                if not (yield from progress.before_item(index, name)):
+                    cancelled = True
+                    break
                 try:
-                    _import_data_overlay(context, item.path, browser.start_frame)
+                    _import_data_overlay(context, path, browser.start_frame)
                     imported += 1
                 except Exception as error:
-                    errors.append(f'{item.name}: {error}')
+                    errors.append(f'{name}: {error}')
+            if not cancelled:
+                progress.update(len(items))
         if errors:
             self.report({'WARNING'} if imported else {'ERROR'}, '\n'.join(errors))
         if not imported:
+            if cancelled:
+                self.report({'WARNING'}, 'Overlay import cancelled.')
             return {'CANCELLED'}
         _refresh_data_overlay(context)
-        self.report({'INFO'}, f'Imported {imported} material and visibility layer(s)')
+        self.report({'WARNING'} if cancelled else {'INFO'},
+                    f'Imported {imported}/{len(items)} material and visibility layer(s)' + (' (cancelled)' if cancelled else ''))
         return {'FINISHED'}
 
 
@@ -1179,19 +991,28 @@ class SUB_OP_remove_data_overlay(Operator):
         return {'FINISHED'}
 
 
+def _is_object_selected(obj, context) -> bool:
+    if obj is None:
+        return False
+    try:
+        return bool(obj.select_get(view_layer=context.view_layer))
+    except (RuntimeError, TypeError):
+        try:
+            return bool(obj.select_get())
+        except RuntimeError:
+            return False
+
+
 class SUB_PT_import_anim(Panel):
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = 'Ultimate'
-    bl_label = 'Animation Importer'
-    bl_options = {'DEFAULT_CLOSED'}
+    bl_label = 'Animation I/O'
 
     @classmethod
     def poll(cls, context):
-        if context.mode == "POSE" or context.mode == "OBJECT":
-            return True
-        return False
-    
+        return getattr(getattr(context, 'scene', None), 'sub_scene_properties', None) is not None
+
     def draw(self, context):
         self.layout.use_property_decorate = False
         layout = self.layout
@@ -1199,11 +1020,27 @@ class SUB_PT_import_anim(Panel):
         obj: bpy.types.Object = context.active_object
         ssp = context.scene.sub_scene_properties
 
+        mode_row = layout.row(align=True)
+        mode_row.prop(ssp, "anim_io_mode", expand=True)
+        io_mode = getattr(ssp, "anim_io_mode", "IMPORT")
+        if io_mode == "EXPORT":
+            from .export_anim import draw_export_anim_ui
+            draw_export_anim_ui(layout, context)
+            return
+        if io_mode == "RAW":
+            draw_raw_animations_ui(layout, context)
+            return
+
+        if context.mode not in {'OBJECT', 'POSE'}:
+            layout.label(text="Switch to Object or Pose Mode to import animations.", icon='INFO')
+            return
+
         # Show load buttons or selection prompt
-        can_import = obj is not None and obj.select_get() and obj.type in {'ARMATURE', 'CAMERA'}
+        selected = _is_object_selected(obj, context)
+        can_import = obj is not None and selected and obj.type in {'ARMATURE', 'CAMERA'}
         if not can_import:
             row = layout.row()
-            if obj is None or not obj.select_get():
+            if obj is None or not selected:
                 row.label(text="Click on an Armature or Camera.")
             else:
                 row.label(text=f'The selected {obj.type.lower()} is not an armature or a camera.')
@@ -1302,6 +1139,9 @@ class SUB_PT_data_overlays(Panel):
 
     @classmethod
     def poll(cls, context):
+        ssp = getattr(getattr(context, 'scene', None), 'sub_scene_properties', None)
+        if ssp is not None and getattr(ssp, 'anim_io_mode', 'IMPORT') != 'IMPORT':
+            return False
         return SUB_OP_import_animation_data_layer.poll(context)
 
     def draw(self, context):
@@ -1337,103 +1177,90 @@ class SUB_PT_data_overlays(Panel):
                 op.track_name = track.name
 
 
-class SUB_PT_raw_animations(Panel):
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = 'Ultimate'
-    bl_label = 'Raw Animations'
-    bl_options = {'DEFAULT_CLOSED'}
+def draw_raw_animations_ui(layout, context):
+    layout.use_property_split = False
+    ssp = context.scene.sub_scene_properties
+    obj = context.active_object
 
-    @classmethod
-    def poll(cls, context):
-        return context.mode in {"POSE", "OBJECT"}
+    help_box = layout.box()
+    help_box.label(text="What are Raw Animations?", icon='INFO')
+    col = help_box.column(align=True)
+    col.scale_y = 0.9
+    col.label(text="Sparse .rawanim files for animator round-trips.")
+    col.label(text="They keep pose/IK keys without baking every frame,")
+    col.label(text="unlike game .nuanmb exports.")
 
-    def draw(self, context):
-        self.layout.use_property_decorate = False
-        layout = self.layout
-        layout.use_property_split = False
-        ssp = context.scene.sub_scene_properties
-        obj = context.active_object
+    if context.mode not in {'OBJECT', 'POSE'}:
+        layout.label(text="Switch to Object or Pose Mode for raw animations.", icon='INFO')
+        return
 
-        help_box = layout.box()
-        help_box.label(text="What are Raw Animations?", icon='INFO')
-        col = help_box.column(align=True)
-        col.scale_y = 0.9
-        col.label(text="Sparse .rawanim files for animator round-trips.")
-        col.label(text="They keep pose/IK keys without baking every frame,")
-        col.label(text="unlike game .nuanmb exports.")
+    if obj is None or not _is_object_selected(obj, context) or obj.type != 'ARMATURE':
+        layout.label(text="Select an armature to import or export raw anims.")
+        return
 
-        if obj is None or not obj.select_get() or obj.type != 'ARMATURE':
-            layout.label(text="Select an armature to import or export raw anims.")
-            return
+    if (
+        not ssp.raw_animation_import_folder_path
+        and is_fighter_motion_body_path(ssp.animation_import_folder_path)
+    ):
+        schedule_raw_animation_list_refresh(context)
 
-        if (
-            not ssp.raw_animation_import_folder_path
-            and is_fighter_motion_body_path(ssp.animation_import_folder_path)
-        ):
-            schedule_raw_animation_list_refresh(context)
+    import_box = layout.box()
+    import_box.label(text="Import", icon='IMPORT')
 
-        import_box = layout.box()
-        import_box.label(text="Import", icon='IMPORT')
+    row = import_box.row()
+    row.operator(
+        SUB_OP_browse_raw_animation_folder.bl_idname,
+        icon='ZOOM_ALL',
+        text='Browse Raw Animation Folder',
+    )
+    row.operator(SUB_OP_refresh_raw_animation_list.bl_idname, icon='FILE_REFRESH', text='')
 
+    row = import_box.row()
+    row.operator(
+        SUB_OP_import_raw_anim_file.bl_idname,
+        icon='IMPORT',
+        text='Import Raw Animation File',
+    )
+
+    display_raw_folder = get_raw_anim_import_directory(ssp)
+    if display_raw_folder:
+        row = import_box.row()
+        row.label(text=f"Folder: {display_raw_folder}")
+
+    if len(ssp.raw_animation_import_files) > 0:
+        row = import_box.row()
+        row.template_list(
+            "SUB_UL_raw_animation_import_list",
+            "",
+            ssp,
+            "raw_animation_import_files",
+            ssp,
+            "raw_animation_import_files_index",
+            rows=3,
+        )
         row = import_box.row()
         row.operator(
-            SUB_OP_browse_raw_animation_folder.bl_idname,
-            icon='ZOOM_ALL',
-            text='Browse Raw Animation Folder',
+            SUB_OP_import_selected_raw_anim.bl_idname,
+            text="Import Selected Raw Animation",
         )
-        row.operator(SUB_OP_refresh_raw_animation_list.bl_idname, icon='FILE_REFRESH', text='')
-
         row = import_box.row()
         row.operator(
-            SUB_OP_import_raw_anim_file.bl_idname,
-            icon='IMPORT',
-            text='Import Raw Animation File',
+            SUB_OP_import_all_raw_anims.bl_idname,
+            text="Import All Raw Animations",
         )
+    elif display_raw_folder:
+        row = import_box.row()
+        row.label(text="No .rawanim files found in this folder.", icon='INFO')
 
-        display_raw_folder = get_raw_anim_import_directory(ssp)
-        if display_raw_folder:
-            row = import_box.row()
-            row.label(text=f"Folder: {display_raw_folder}")
-
-        if len(ssp.raw_animation_import_files) > 0:
-            row = import_box.row()
-            row.template_list(
-                "SUB_UL_raw_animation_import_list",
-                "",
-                ssp,
-                "raw_animation_import_files",
-                ssp,
-                "raw_animation_import_files_index",
-                rows=3,
-            )
-            row = import_box.row()
-            row.operator(
-                SUB_OP_import_selected_raw_anim.bl_idname,
-                text="Import Selected Raw Animation",
-            )
-            row = import_box.row()
-            row.operator(
-                SUB_OP_import_all_raw_anims.bl_idname,
-                text="Import All Raw Animations",
-            )
-        elif display_raw_folder:
-            row = import_box.row()
-            row.label(text="No .rawanim files found in this folder.", icon='INFO')
-
-        export_box = layout.box()
-        export_box.label(text="Export", icon='EXPORT')
-        export_box.prop(ssp, "anim_include_raw_animation", text="Include Raw with .NUANMB Export")
-        row = export_box.row()
-        row.scale_y = 1.0
-        row.operator('sub.raw_anim_export', icon='EXPORT', text='Export Raw Animation')
-
-    def draw_header_preset(self, context):
-        from ..core.ui_help import draw_panel_help
-        draw_panel_help(self.layout, self)
+    export_box = layout.box()
+    export_box.label(text="Export", icon='EXPORT')
+    export_box.prop(ssp, "anim_include_raw_animation", text="Include Raw with .NUANMB Export")
+    row = export_box.row()
+    row.scale_y = 1.0
+    row.operator('sub.raw_anim_export', icon='EXPORT', text='Export Raw Animation')
 
 
-class SUB_OP_import_anim(Operator):
+class SUB_OP_import_anim(BatchOperator, Operator):
     bl_idname = 'sub.import_anim'
     bl_label = 'Import Animations'
     bl_description = 'Import one or more selected .nuanmb files'
@@ -1490,7 +1317,7 @@ class SUB_OP_import_anim(Operator):
         context.window_manager.fileselect_add(self)
         return {'RUNNING_MODAL'}
 
-    def execute(self, context):
+    def batch_steps(self, context):
         if self.files:
             folder = Path(self.directory or self.filepath).parent if not self.directory else Path(self.directory)
             paths = [folder / entry.name for entry in self.files]
@@ -1508,13 +1335,14 @@ class SUB_OP_import_anim(Operator):
         if not paths:
             self.report({"ERROR"}, "No animation files selected!")
             return {'CANCELLED'}
-        imported, failed = import_animation_paths(context, self, paths)
+        imported, failed = yield from import_animation_steps(context, self, paths)
         if imported == 0:
             return {'CANCELLED'}
-        message = f'Imported {imported} animation(s)'
-        if failed:
-            message += f'; {failed} failed'
-        self.report({'WARNING'} if failed else {'INFO'}, message)
+        if imported + failed >= len(paths):
+            message = f'Imported {imported} animation(s)'
+            if failed:
+                message += f'; {failed} failed'
+            self.report({'WARNING'} if failed else {'INFO'}, message)
         return {'FINISHED'}
   
 def poll_cameras(self, obj):

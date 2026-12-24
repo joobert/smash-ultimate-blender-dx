@@ -27,7 +27,7 @@ def make_rig(name, bones):
     return ob
 
 
-# 1. Core UI exposes the optional Lower Spine (`spine`) slot without breaking the 5 required slots.
+# 1. Core shows Lower Spine only when populated.
 driver = make_rig('DriverSmash', ['Trans', 'Hip', 'Waist', 'Bust', 'Neck', 'Head'])
 receiver = make_rig('Receiver3Spine', ['root', 'hips', 'spine_1', 'spine_2', 'spine_3', 'neck', 'head'])
 
@@ -47,7 +47,14 @@ class Recorder:
 
 
 mapping_ui.draw_core(Recorder(), receiver)
-assert ('spine', 'Lower Spine') in core_props, core_props
+assert core_props == list(mapping_ui.CORE_SLOTS), core_props
+core_props.clear()
+receiver.data.expykit_retarget.spine.spine = 'spine_1'
+mapping_ui.draw_core(Recorder(), receiver)
+assert ('spine', 'Lower Spine') in core_props
+assert mapping_ui.section_count(receiver.data, 'core') == (1, 6)
+assert receiver.data.expykit_retarget.spine.spine == 'spine_1'
+receiver.data.expykit_retarget.spine.spine = ''
 assert mapping_ui.section_count(driver.data, 'core') == (0, 5)
 
 # 2. A custom bone on the receiver (`spine_1`) can target a bone already mapped in Core (`Waist`),

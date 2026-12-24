@@ -1,4 +1,4 @@
-"""Mirror selected edit bones across X using Smash L/R names."""
+"""Mirror selected edit bones across X using Smash L/R and FLIP names."""
 import re
 
 import bpy
@@ -7,6 +7,8 @@ from mathutils import Vector
 
 # Same suffix rule as animation mirroring: HaveR <-> HaveL, FingerL11 <-> FingerR11.
 _LR_SUFFIX = re.compile(r'^(.+)([LR])(\d*)$')
+# Bones without a side: Badge <-> BadgeFLIP. Case-sensitive, like L and R.
+_FLIP = 'FLIP'
 
 
 def swap_lr_bone_name(name):
@@ -18,17 +20,20 @@ def swap_lr_bone_name(name):
 
 
 def mirrored_vertex_group_map(names, bone_names=()):
-    """Swap standard and custom sided weights without treating all-caps words as sided."""
+    """Swap standard, custom L/R, and FLIP weights without treating all-caps words as sided."""
     names = tuple(names)
     known = set(names) | set(bone_names)
     rename = {}
     for name in names:
         match = _LR_SUFFIX.match(name)
-        if not match:
+        if match:
+            prefix = match[1]
+            swapped = swap_lr_bone_name(name)
+            if not prefix[-1].isupper() or swapped in known:
+                rename[name] = swapped
             continue
-        prefix = match[1]
-        swapped = swap_lr_bone_name(name)
-        if not prefix[-1].isupper() or swapped in known:
+        swapped = mirror_bone_name(name)
+        if swapped != name and swapped in known:
             rename[name] = swapped
     return rename
 
@@ -38,8 +43,13 @@ def bone_side(name):
     return match.group(2) if match else None
 
 
-def _opposite(side):
-    return 'R' if side == 'L' else 'L'
+def mirror_bone_name(name):
+    """HaveR <-> HaveL; a name with no side pairs with its FLIP name."""
+    if bone_side(name):
+        return swap_lr_bone_name(name)
+    if name.endswith(_FLIP) and name != _FLIP:
+        return name[:-len(_FLIP)]
+    return name + _FLIP
 
 
 def _depth(bone):
@@ -51,28 +61,10 @@ def _depth(bone):
     return depth
 
 
-def _ancestors(bone):
-    names = []
-    current = bone.parent
-    while current is not None:
-        names.append(current.name)
-        current = current.parent
-    return names
-
-
-def _infer_side(ancestors, rename):
-    for name in ancestors:
-        side = bone_side(rename.get(name, name))
-        if side:
-            return side
-    return None
-
-
 class _Snap:
     def __init__(self, bone):
         self.name = bone.name
         self.parent_name = bone.parent.name if bone.parent else None
-        self.ancestors = _ancestors(bone)
         self.depth = _depth(bone)
         self.head = bone.head.copy()
         self.tail = bone.tail.copy()
@@ -99,65 +91,17 @@ class _Snap:
 
 
 class _Plan:
-    def __init__(self, snap, source_name, mirror_name):
+    def __init__(self, snap, available):
         self.snap = snap
-        self.original = snap.name
-        self.source_name = source_name
-        self.mirror_name = mirror_name
-        self.parent_name = snap.parent_name
+        self.source_name = snap.name
+        self.mirror_name = mirror_bone_name(snap.name)
         self.depth = snap.depth
         self.mirror_parent = None
-
-
-def _plans_for(snaps, existing_names):
-    """Name each selected bone and the bone it mirrors onto.
-
-    A name that already ends in L or R is swapped (HaveR -> HaveL). A name
-    with no side, such as Item parented under HandR, is renamed ItemR and
-    mirrored as ItemL. The side comes from the nearest ancestor that has one.
-    """
-    skipped = []
-    rename = {}
-    drafts = []
-    for snap in sorted(snaps, key=lambda item: (item.depth, item.name)):
-        side = bone_side(snap.name)
-        if side:
-            source_name = snap.name
-            mirror_name = swap_lr_bone_name(snap.name)
-        else:
-            side = _infer_side(snap.ancestors, rename)
-            if side is None:
-                skipped.append((snap.name, "could not tell L or R from its parents"))
-                continue
-            source_name = f"{snap.name}{side}"
-            mirror_name = f"{snap.name}{_opposite(side)}"
-        if source_name == mirror_name:
-            skipped.append((snap.name, "name has no other side"))
-            continue
-        rename[snap.name] = source_name
-        drafts.append(_Plan(snap, source_name, mirror_name))
-
-    freed = {plan.original for plan in drafts if plan.source_name != plan.original}
-    occupied = set(existing_names) - freed
-    claimed = set()
-    accepted = []
-    for plan in drafts:
-        if plan.source_name in claimed or (
-            plan.source_name != plan.original and plan.source_name in occupied
-        ):
-            skipped.append((plan.original, f"{plan.source_name} already exists"))
-            continue
-        claimed.add(plan.source_name)
-        occupied.add(plan.source_name)
-        accepted.append(plan)
-
-    final_names = {plan.original: plan.source_name for plan in accepted}
-    for plan in accepted:
-        if plan.parent_name is None:
-            continue
-        parent_name = final_names.get(plan.parent_name, plan.parent_name)
-        plan.mirror_parent = swap_lr_bone_name(parent_name)
-    return accepted, skipped
+        if snap.parent_name is not None:
+            self.mirror_parent = mirror_bone_name(snap.parent_name)
+            # A center parent such as Hip has no other side, so both bones share it.
+            if not bone_side(snap.parent_name) and self.mirror_parent not in available:
+                self.mirror_parent = snap.parent_name
 
 
 def _mirror_point(point):
@@ -201,20 +145,16 @@ def mirror_selected_bones(armature):
     """Mirror edit bones selected on `armature`.
 
     Returns (mirrored, skipped, warnings). `mirrored` is a list of
-    (source name after rename, mirrored name). The armature must be in
+    (source name, mirrored name). The armature must be in
     Edit Mode. Positions are mirrored across armature X, which is the
     left/right plane of an imported Smash skeleton.
     """
     bones = armature.data.edit_bones
     selected = [bone for bone in bones if bone.select]
     snaps = [_Snap(bone) for bone in selected]
-    plans, skipped = _plans_for(snaps, set(bones.keys()))
-    if not plans:
-        return [], skipped, []
-
-    for plan in plans:
-        if plan.source_name != plan.original:
-            bones[plan.original].name = plan.source_name
+    available = set(bones.keys()) | {mirror_bone_name(snap.name) for snap in snaps}
+    plans = [_Plan(snap, available) for snap in sorted(snaps, key=lambda item: (item.depth, item.name))]
+    skipped = []
 
     mirrored_bones = []
     for plan in plans:
@@ -223,7 +163,7 @@ def mirror_selected_bones(armature):
             bone = bones.new(plan.mirror_name)
         if bone.name != plan.mirror_name:
             bones.remove(bone)
-            skipped.append((plan.original, f"could not name the mirror {plan.mirror_name}"))
+            skipped.append((plan.source_name, f"could not name the mirror {plan.mirror_name}"))
             continue
         _apply_mirrored_transform(bone, plan.snap)
         _assign_collections(armature.data, bone, plan.snap.collections)
@@ -242,7 +182,11 @@ def mirror_selected_bones(armature):
                     f"{plan.mirror_name} was not parented because {plan.mirror_parent} does not exist"
                 )
         bone.parent = parent
-        bone.use_connect = bool(parent is not None and plan.snap.use_connect)
+        connect = parent is not None and plan.snap.use_connect
+        if connect and plan.mirror_parent == plan.snap.parent_name:
+            # Connecting to a shared parent would snap an off-center copy to its tail.
+            connect = (bone.head - parent.tail).length < 1e-5
+        bone.use_connect = connect
 
     if mirrored_bones:
         bones.active = mirrored_bones[-1][1]
@@ -262,8 +206,8 @@ class SUB_OP_mirror_bone(Operator):
     bl_label = "Mirror Selected Bones"
     bl_description = (
         "Mirror the selected edit bones across X. HaveR becomes HaveL and is parented "
-        "to the other side of its parent (HandR -> HandL). A bone named Item parented "
-        "to HandR is renamed ItemR and mirrored as ItemL. The source bones are deselected "
+        "to the other side of its parent (HandR -> HandL). A bone with no L or R in "
+        "its name is mirrored with a FLIP suffix (Badge -> BadgeFLIP). The source bones are deselected "
         "and the mirrored ones stay selected."
     )
     bl_options = {'REGISTER', 'UNDO'}

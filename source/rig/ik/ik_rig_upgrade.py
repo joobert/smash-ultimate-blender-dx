@@ -521,7 +521,10 @@ def _select_ultimate_tab(attempts=10):
 
 
 def reveal_update_button(context):
-    """Open the sidebar on the Ultimate tab with Misc. expanded at the update button."""
+    """Open the sidebar on Ultimate > Prep with Smash Viewport & Utilities expanded."""
+    ssp = getattr(getattr(context, 'scene', None), 'sub_scene_properties', None)
+    if ssp is not None and hasattr(ssp, 'ui_hub_tab'):
+        ssp.ui_hub_tab = 'PREP'
     for area, _region in _sidebars(context.window_manager):
         area.spaces.active.show_region_ui = True
         area.tag_redraw()
@@ -551,7 +554,7 @@ class SUB_OT_ik_update_prompt(bpy.types.Operator):
             for obj in candidates:
                 menu.layout.operator(SUB_OT_update_old_ik.bl_idname,
                                      text='Update: ' + obj.name).rig_name = obj.name
-            menu.layout.label(text='Also available later in Ultimate > Misc.')
+            menu.layout.label(text='Also available later in Ultimate > Prep > Smash Viewport & Utilities')
         # Register before the popup so the popup's handler sits in front and blocks this one
         # until the popup (and any update dialog it opens) has closed.
         context.window_manager.modal_handler_add(self)

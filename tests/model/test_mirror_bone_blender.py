@@ -78,26 +78,34 @@ assert mirrored == [('HaveL', 'HaveR')]
 assert close(bones['HaveR'].head, (1, 0.4, 0))
 assert abs(bones['HaveR'].roll - 0.35) < 1e-5
 
-# An unsided bone takes its side from the parent, then parents the copy to the other side.
+# An unsided bone keeps its name and gets a FLIP copy, parented to the other side.
 item = add_bone(bones, 'Item', (1.1, 0.2, 0), (1.1, 0.6, 0), parent=bones['HandR'], roll=-0.2)
 select(bones, 'Item')
 mirrored, skipped, warnings = mirror_bone.mirror_selected_bones(armature)
-assert mirrored == [('ItemR', 'ItemL')], mirrored
-assert bones['ItemR'].parent == bones['HandR']
-assert bones['ItemL'].parent == bones['HandL']
-assert close(bones['ItemL'].head, (-1.1, 0.2, 0))
-assert abs(bones['ItemL'].roll - 0.2) < 1e-5
+assert mirrored == [('Item', 'ItemFLIP')], mirrored
+assert bones['Item'].parent == bones['HandR']
+assert bones['ItemFLIP'].parent == bones['HandL']
+assert close(bones['ItemFLIP'].head, (-1.1, 0.2, 0))
+assert abs(bones['ItemFLIP'].roll - 0.2) < 1e-5
+# Mirroring the FLIP copy returns the original.
+mirrored, skipped, warnings = mirror_bone.mirror_selected_bones(armature)
+assert mirrored == [('ItemFLIP', 'Item')], mirrored
+assert close(bones['Item'].head, (1.1, 0.2, 0))
 
-# Side walks up through an unsided parent, and a selected chain parents to the mirrored parent.
+# A selected chain parents to the mirrored parent.
 socket = add_bone(bones, 'Socket', (1, 1, 0), (1, 1.2, 0), parent=bones['HandR'])
 gem = add_bone(bones, 'Gem', (1, 1.5, 0), (1, 1.8, 0.2), parent=socket, roll=0.1)
 select(bones, 'Socket', 'Gem')
 mirrored, skipped, warnings = mirror_bone.mirror_selected_bones(armature)
-assert dict(mirrored) == {'SocketR': 'SocketL', 'GemR': 'GemL'}
-assert bones['SocketL'].parent == bones['HandL']
-assert bones['GemL'].parent == bones['SocketL']
-assert bones['GemR'].parent == bones['SocketR']
-assert close(bones['GemL'].tail, (-1, 1.8, 0.2))
+assert dict(mirrored) == {'Socket': 'SocketFLIP', 'Gem': 'GemFLIP'}
+assert bones['SocketFLIP'].parent == bones['HandL']
+assert bones['GemFLIP'].parent == bones['SocketFLIP']
+assert bones['Gem'].parent == bones['Socket']
+assert close(bones['GemFLIP'].tail, (-1, 1.8, 0.2))
+
+# Case matters: a lowercase l/r is not a side, and "flip" is not FLIP.
+assert [mirror_bone.mirror_bone_name(n) for n in ('Collar', 'tail', 'Badge_flip', 'HaveR', 'BadgeFLIP')] == [
+    'CollarFLIP', 'tailFLIP', 'Badge_flipFLIP', 'HaveL', 'Badge']
 
 # Numbered suffixes swap the letter and keep the digits.
 finger = add_bone(bones, 'FingerL11', (-0.4, 0.2, 0), (-0.4, 0.5, 0), parent=bones['HandL'])
@@ -107,14 +115,15 @@ assert mirrored == [('FingerL11', 'FingerR11')]
 assert bones['FingerR11'].parent == bones['HandR']
 assert close(bones['FingerR11'].head, (0.4, 0.2, 0))
 
-# No L/R ancestor: leave the bone alone.
-hip = add_bone(bones, 'Hip', (0, 0, 1), (0, 0.2, 1))
-center = add_bone(bones, 'Badge', (0, 0.1, 1), (0, 0.3, 1), parent=hip)
+# A center parent is shared, and a connected copy is not snapped to its tail.
+hip = add_bone(bones, 'Hip', (0, 0, 1), (0.2, 0.2, 1))
+center = add_bone(bones, 'Badge', (0.2, 0.2, 1), (0.5, 0.3, 1), parent=hip, use_connect=True)
 select(bones, 'Badge')
 mirrored, skipped, warnings = mirror_bone.mirror_selected_bones(armature)
-assert mirrored == []
-assert skipped == [('Badge', 'could not tell L or R from its parents')]
-assert 'BadgeL' not in bones and 'BadgeR' not in bones
+assert mirrored == [('Badge', 'BadgeFLIP')] and not skipped and not warnings
+assert bones['BadgeFLIP'].parent == bones['Hip'] and not bones['BadgeFLIP'].use_connect
+assert close(bones['BadgeFLIP'].head, (-0.2, 0.2, 1))
+assert 'HipFLIP' not in bones
 
 # The other parent is missing: still create the bone and say why it has no parent.
 lone = new_armature()
@@ -140,18 +149,6 @@ assert close(both_bones['HaveR'].head, (2, 0.1, 0))
 assert abs(both_bones['HaveL'].roll - (-0.25)) < 1e-5
 assert abs(both_bones['HaveR'].roll - 0.1) < 1e-5
 
-# A rename cannot take a name that already belongs to another bone.
-clash = new_armature()
-clash_bones = clash.data.edit_bones
-held = add_bone(clash_bones, 'HandR', (1, 0, 0), (1, 0.3, 0))
-add_bone(clash_bones, 'Item', (1, 0.4, 0), (1, 0.6, 0), parent=held)
-add_bone(clash_bones, 'ItemR', (2, 0, 0), (2, 0.2, 0))
-select(clash_bones, 'Item')
-mirrored, skipped, warnings = mirror_bone.mirror_selected_bones(clash)
-assert mirrored == []
-assert skipped == [('Item', 'ItemR already exists')]
-assert 'Item' in clash_bones
-
 assert mirror_bone.mirrored_vertex_group_map([
     'ClavicleR', 'HaveR', 'SwordL', 'Hip', 'FingerL11', 'Item', 'WingR2', 'COLOR',
 ]) == {
@@ -160,6 +157,13 @@ assert mirror_bone.mirrored_vertex_group_map([
     'SwordL': 'SwordR',
     'FingerL11': 'FingerR11',
     'WingR2': 'WingL2',
+}
+assert mirror_bone.mirrored_vertex_group_map(
+    ['Item', 'BadgeFLIP', 'Hip'],
+    bone_names=['Item', 'ItemFLIP', 'Badge', 'BadgeFLIP', 'Hip'],
+) == {
+    'Item': 'ItemFLIP',
+    'BadgeFLIP': 'Badge',
 }
 
 print('MIRROR BONE PASSED')

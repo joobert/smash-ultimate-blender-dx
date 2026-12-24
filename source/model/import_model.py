@@ -321,12 +321,45 @@ def refresh_model_import_list(ssp, directory: str) -> int:
     return count
 
 
+_pending_last_model_folder: tuple[str, str] | None = None
+
+
+def _load_last_model_folder_timer():
+    global _pending_last_model_folder
+    pending, _pending_last_model_folder = _pending_last_model_folder, None
+    if not pending:
+        return None
+    scene_name, folder = pending
+    scene = bpy.data.scenes.get(scene_name) if scene_name else None
+    ssp = getattr(scene, "sub_scene_properties", None) if scene is not None else None
+    if ssp is None or ssp.model_import_folder_path or not folder or not os.path.isdir(folder):
+        return None
+    try:
+        ssp.model_import_folder_path = folder
+        refresh_model_import_list(ssp, folder)
+        for screen in getattr(bpy.data, "screens", ()):
+            for area in screen.areas:
+                if area.type == "VIEW_3D":
+                    area.tag_redraw()
+    except Exception:
+        pass
+    return None
+
+
+def _schedule_last_model_folder_load(scene, folder: str):
+    global _pending_last_model_folder
+    if scene is None or not folder:
+        return
+    _pending_last_model_folder = (scene.name, folder)
+    if not bpy.app.timers.is_registered(_load_last_model_folder_timer):
+        bpy.app.timers.register(_load_last_model_folder_timer, first_interval=0.0)
+
+
 class SUB_PT_import_model(Panel):
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = 'Ultimate'
-    bl_label = 'Model Importer'
-    bl_options = {'DEFAULT_CLOSED'}
+    bl_label = 'Model I/O'
 
     @classmethod
     def poll(cls, context):
@@ -338,10 +371,16 @@ class SUB_PT_import_model(Panel):
         layout = self.layout
         layout.use_property_split = False
 
-        # Try to load last directory when panel is first drawn
-        if ssp.model_import_folder_path == '' and ssp.last_model_folder and os.path.exists(ssp.last_model_folder):
-            ssp.model_import_folder_path = ssp.last_model_folder
-            bpy.ops.sub.ssbh_model_folder_selector(directory=ssp.last_model_folder)
+        mode_row = layout.row(align=True)
+        mode_row.prop(ssp, "model_io_mode", expand=True)
+        if getattr(ssp, "model_io_mode", "IMPORT") == "EXPORT":
+            from .export_model import draw_export_model_ui
+            draw_export_model_ui(layout, context)
+            return
+
+        # Defer restoring last directory out of draw() (ID writes are forbidden in draw).
+        if ssp.model_import_folder_path == '' and ssp.last_model_folder and os.path.isdir(ssp.last_model_folder):
+            _schedule_last_model_folder_load(context.scene, ssp.last_model_folder)
 
         from ..core.addon_preferences import default_model_import_folders, label_for_model_import_folder
         saved_folders = default_model_import_folders(context)

@@ -125,6 +125,42 @@ check('CONSTRAINED')
 check(False, bone_parent=True)
 
 
+def check_worker_ik_parent():
+    """A finger constrained in world space needs the same wrist in the worker."""
+    from unittest.mock import patch
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    source, dest = rig('Source'), rig('Destination')
+    action = clip(source, 'Grip')
+    source.pose.bones['helper_RET'].rotation_mode = 'XYZ'
+    source.pose.bones['helper_RET'].rotation_euler.x = 0.45
+    wrist = dest.pose.bones['root'].constraints.new('COPY_ROTATION')
+    wrist.target, wrist.subtarget = source, 'root'
+    finger = dest.pose.bones['child'].constraints.new('COPY_ROTATION')
+    finger.target, finger.subtarget = source, 'helper_RET'
+    bpy.types.Armature.sub_use_ik_arms = bpy.props.FloatProperty(default=0.0)
+    try:
+        dest.data.sub_use_ik_arms = 1.0
+        driver = wrist.driver_add('influence').driver
+        driver.type = 'AVERAGE'
+        target = driver.variables.new().targets[0]
+        target.id_type, target.id = 'ARMATURE', dest.data
+        target.data_path = 'sub_use_ik_arms'
+        reference = expected(source, dest, action)
+        with patch.object(baker, '_should_use_workers', return_value=True):
+            pairs = baker.bake_visual_actions(bpy.context, source, dest, [action], keep_ik_bones=True)
+        baker.load_baked_action(dest, pairs[0][1])
+        for frame, matrices in enumerate(reference, 1):
+            bpy.context.scene.frame_set(frame)
+            for bone, matrix in zip(dest.pose.bones, matrices):
+                actual = dest.matrix_world @ bone.matrix
+                assert max(abs(a - b) for r, s in zip(actual, matrix) for a, b in zip(r, s)) < 2e-5, bone.name
+    finally:
+        del bpy.types.Armature.sub_use_ik_arms
+
+
+check_worker_ik_parent()
+
+
 def check_same_armature_and_rollback():
     bpy.ops.wm.read_factory_settings(use_empty=True)
     source = rig('Own Actions')
@@ -193,7 +229,7 @@ def check_live_samples_no_temp_scene_override_leak():
     orig_scene = bpy.context.scene
     orig_vl = bpy.context.view_layer
     names = [b.name for b in dest.pose.bones]
-    bases = [list(map(list, obj.matrix_basis)) for obj in (source, dest)]
+    bases = [baker._object_channels(obj, static=True) for obj in (source, dest)]
     slots = [None] * len(actions)
 
     yielded = 0
@@ -209,6 +245,37 @@ def check_live_samples_no_temp_scene_override_leak():
 
 
 check_live_samples_no_temp_scene_override_leak()
+
+
+def check_interactive_bake():
+    from unittest.mock import patch
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    source, dest = rig('Source'), rig('Destination')
+    extra = bpy.data.objects.new('Extra', None)
+    bpy.context.collection.objects.link(extra)
+    action = clip(source, 'Interactive')
+    scene = bpy.context.scene
+    frame = scene.frame_current
+    # Force a timer break after each sampled frame, even on a fast machine.
+    with patch.object(baker.time, 'perf_counter', side_effect=iter(range(1000))):
+        for cancel in (True, False):
+            steps = baker.bake_visual_steps(bpy.context, source, dest, [action], interactive=True)
+            badge = next(steps)
+            assert next(steps) is badge and 0 < badge.fraction < 1
+            assert bpy.context.scene == scene
+            if cancel:
+                badge.request_cancel()
+            pairs = baker.run_bake_steps(steps)
+            assert scene.frame_current == frame
+            assert not bpy.data.scenes.get('__ultimate_bake_eval')
+            if cancel:
+                assert not pairs and action.name == 'Interactive'
+                assert source.animation_data.action == action
+            else:
+                assert len(pairs) == 1 and pairs[0][1].name == 'Interactive'
+
+
+check_interactive_bake()
 
 
 def check_unkeyed_bones_skipped_in_retarget_bake():
@@ -272,4 +339,125 @@ def check_unkeyed_bones_skipped_in_retarget_bake():
 
 
 check_unkeyed_bones_skipped_in_retarget_bake()
+
+
+def check_object_motion(start):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    obj = rig('Animated')
+    obj.location.y = 8
+    obj.delta_location.z = 3
+    for frame in (1, 2, 3):
+        obj.location.x = frame * 2
+        obj.delta_location.x = frame
+        obj.scale.x = 0 if frame == 2 else 1
+        for path in ('location', 'delta_location', 'scale'):
+            obj.keyframe_insert(path, index=0, frame=frame)
+    bpy.context.scene.frame_set(start)
+    action = obj.animation_data.action
+    baker.bake_visual_actions(bpy.context, obj, obj, [action], parallel=False)
+    for frame in (1, 2, 3):
+        bpy.context.scene.frame_set(frame)
+        assert tuple(obj.location) == (0, 8, 0), obj.location
+        assert tuple(obj.delta_location) == (0, 0, 0)
+        assert tuple(obj.scale) == (1, 1, 1)
+        root = obj.pose.bones['root']
+        assert abs(root.matrix.translation.x - frame * 3) < 1e-5, root.matrix
+        assert abs(root.matrix.translation.z - 3) < 1e-5, root.matrix
+
+
+check_object_motion(1)
+check_object_motion(2)
+
+
+def check_mixed_motion(previous_frame):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    obj = rig('Mixed')
+    obj.location.y = 8
+    idle = clip(obj, 'Idle')
+    move = clip(obj, 'Move')
+    for frame in (1, 3):
+        obj.location.x = frame * 2
+        obj.keyframe_insert('location', index=0, frame=frame)
+    bpy.context.scene.frame_set(previous_frame)
+    baker.assign_action(obj.animation_data, idle)
+    bpy.context.scene.frame_set(1)
+    pairs = baker.bake_visual_actions(bpy.context, obj, obj, [move, idle], parallel=False)
+    for (_, action), expected in zip(pairs, ((2, 4, 6), (0, 0, 0))):
+        baker.load_baked_action(obj, action)
+        for frame, x in enumerate(expected, 1):
+            bpy.context.scene.frame_set(frame)
+            assert tuple(obj.location) == (0, 8, 0), obj.location
+            assert abs(obj.pose.bones['root'].matrix.translation.x - x) < 1e-5
+
+
+check_mixed_motion(1)
+check_mixed_motion(3)
+
+
+def check_custom_ik_output():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    obj = rig('Custom')
+    source = rig('Other')
+    obj.data.bones['rest'].name = 'FootIKL'
+    source.data.bones['rest'].name = 'FootIKL'
+    obj.data.bones['child'].name = 'ankle.L'
+    ankle = obj.pose.bones['ankle.L']
+    output = ankle.constraints.new('COPY_ROTATION')
+    output.target, output.subtarget = obj, 'FootIKL'
+    link = ankle.constraints.new('COPY_ROTATION')
+    link.target, link.subtarget = source, 'FootIKL'
+    action = clip(obj, 'Custom IK', sparse=True)
+    baker.bake_visual_actions(bpy.context, obj, obj, [action], parallel=False, keep_ik_bones=True)
+    assert not output.mute and link.mute
+    before = ankle.matrix.to_quaternion()
+    obj.pose.bones['FootIKL'].rotation_quaternion = (0.8, 0.6, 0, 0)
+    bpy.context.view_layer.update()
+    assert before.rotation_difference(ankle.matrix.to_quaternion()).angle > 0.5
+
+
+check_custom_ik_output()
+
+
+def check_partial_cancel():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    source, dest = rig('Source'), rig('Destination')
+    constraint = dest.pose.bones['root'].constraints.new('COPY_TRANSFORMS')
+    constraint.target, constraint.subtarget = source, 'root'
+    actions = [clip(source, 'First'), clip(source, 'Second')]
+    steps = baker.bake_visual_steps(bpy.context, source, dest, actions, parallel=False, interactive=True)
+    badge = next(steps)
+    while badge.done < 1:
+        badge = next(steps)
+    badge.request_cancel()
+    pairs = baker.run_bake_steps(steps)
+    assert len(pairs) == 1 and pairs[0][1].name == 'First'
+    assert source.animation_data.action == actions[1] and actions[1].name == 'Second'
+    assert dest.animation_data.action is None and not constraint.mute
+
+
+check_partial_cancel()
+
+
+def check_floor_contact_constraints_preserved():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    obj = rig('FloorRig')
+    obj.data.bones['rest'].name = 'BL_SUB_IK_FootL'
+    obj.data.bones['child'].name = 'Trans'
+    solved = bpy.data.objects.new('FloorSolved', None)
+    bpy.context.collection.objects.link(solved)
+    solved['sub_floor_owner'] = obj
+    solve = obj.pose.bones['BL_SUB_IK_FootL'].constraints.new('IK')
+    solve.name = 'SUB IK Solve'
+    solve.target = solved
+    body = obj.pose.bones['Trans'].constraints.new('COPY_LOCATION')
+    body.name = 'SUB Floor Body Height'
+    body.target = solved
+    assert baker.is_rig_ik_constraint(obj, obj.pose.bones['BL_SUB_IK_FootL'], solve)
+    assert baker.is_rig_ik_constraint(obj, obj.pose.bones['Trans'], body)
+    action = clip(obj, 'FloorClip', sparse=True)
+    baker.bake_visual_actions(bpy.context, obj, obj, [action], parallel=False, keep_ik_bones=True)
+    assert not solve.mute and not body.mute
+
+
+check_floor_contact_constraints_preserved()
 print('ALL VISUAL BAKE TESTS PASSED')

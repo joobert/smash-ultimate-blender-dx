@@ -7,7 +7,7 @@ that stay at rest get no curves).
 """
 from __future__ import annotations
 
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
@@ -122,11 +122,7 @@ def load_baked_action(armature, action):
     return True
 
 
-def _assign_driving_action(source, action, slot_handle=None):
-    source.animation_data_create()
-    source.animation_data.action = action
-    if action is None:
-        return
+def _driving_slot(source, action, slot_handle=None):
     slots = getattr(action, 'slots', ())
     slot = next((s for s in slots if s.handle == slot_handle), None)
     if slot is None:
@@ -143,6 +139,15 @@ def _assign_driving_action(source, action, slot_handle=None):
         candidates = populated or object_slots
         slot = next((s for s in candidates if slot_display_name(s) == source.name),
                     candidates[0] if candidates else None)
+    return slot
+
+
+def _assign_driving_action(source, action, slot_handle=None):
+    source.animation_data_create()
+    source.animation_data.action = action
+    if action is None:
+        return
+    slot = _driving_slot(source, action, slot_handle)
     if slot is not None:
         source.animation_data.action_slot = slot
     else:
@@ -404,12 +409,12 @@ class _RigSamplePlan:
     """Precomputed rest-pose constants and bone metadata reused across all clips."""
 
     __slots__ = (
-        'names', 'n_bones', 'modes', 'all_modes', 'in_order', 'parent_idx',
+        'names', 'n_bones', 'modes', 'in_order', 'parent_idx',
         'rest_inv', 'rest_rel_inv', 'rest_rel_np', 'fast_ok', 'has_parent',
         'active_indices', 'active_fast_roots', 'active_fast_children',
         'active_fast_child_parents', 'active_fast_uniq_parents',
         'active_fast_parent_inv_map', 'active_fast_all', 'active_slow',
-        'quat_indices', 'aa_indices', 'aa_identity', 'obj_mode',
+        'quat_indices', 'aa_indices', 'aa_identity',
         'use_foreach_matrix',
     )
 
@@ -419,8 +424,6 @@ class _RigSamplePlan:
         pose_bones = dest.pose.bones
         data_bones = dest.data.bones
         self.modes = [pose_bones[n].rotation_mode for n in self.names]
-        self.obj_mode = dest.rotation_mode
-        self.all_modes = self.modes + [self.obj_mode]
         self.in_order = (
             len(pose_bones) == self.n_bones
             and all(pb.name == n for pb, n in zip(pose_bones, self.names))
@@ -475,7 +478,7 @@ class _RigSamplePlan:
             active_set = set()
             for bi, n in enumerate(self.names):
                 pb = pose_bones[n]
-                if not self.fast_ok[bi] or n.endswith('_RET') or len(pb.constraints) > 0:
+                if self.parent_idx[bi] < 0 or not self.fast_ok[bi] or n.endswith('_RET') or len(pb.constraints) > 0:
                     active_set.add(bi)
                 for con in pb.constraints:
                     ctype = getattr(con, 'type', '')
@@ -510,8 +513,8 @@ class _RigSamplePlan:
         )
         self.active_slow = [bi for bi in self.active_indices if not self.fast_ok[bi]]
 
-        self.quat_indices = [i for i, m in enumerate(self.all_modes) if m == 'QUATERNION']
-        self.aa_indices = [i for i, m in enumerate(self.all_modes) if m == 'AXIS_ANGLE']
+        self.quat_indices = [i for i, m in enumerate(self.modes) if m == 'QUATERNION']
+        self.aa_indices = [i for i, m in enumerate(self.modes) if m == 'AXIS_ANGLE']
         axis, angle = Quaternion().to_axis_angle()
         self.aa_identity = (float(angle), float(axis.x), float(axis.y), float(axis.z))
         # PoseBones.foreach_get('matrix', ...) is a single C memcpy in Blender 4.x/5.x
@@ -523,7 +526,87 @@ class _RigSamplePlan:
         )
 
 
-def _sample_action_packed(
+def run_bake_steps(steps):
+    """Drain the same bake synchronously for scripts, workers and background Blender."""
+    while True:
+        try:
+            next(steps)
+        except StopIteration as done:
+            return done.value
+
+
+def _sample_action_packed(*args, **kwargs):
+    return run_bake_steps(_sample_steps(*args, **kwargs))
+
+
+_DELTA_DEFAULTS = {
+    'delta_location': (0, 0, 0), 'delta_scale': (1, 1, 1),
+    'delta_rotation_euler': (0, 0, 0), 'delta_rotation_quaternion': (1, 0, 0, 0),
+}
+
+
+def _action_slot_fcurves(obj, action):
+    from ..fcurve_compat import get_all_action_fcurves
+
+    slot = _driving_slot(obj, action)
+    if slot is None:
+        yield from get_all_action_fcurves(action, id_type='OBJECT')
+        return
+    for layer in action.layers:
+        for strip in layer.strips:
+            bag = strip.channelbag(slot, ensure=False)
+            if bag is not None:
+                yield from bag.fcurves
+
+
+def _placement_curves(obj, actions):
+    from ..fcurve_compat import get_fcurves_for_assigned_slot
+
+    anim = getattr(obj, 'animation_data', None)
+    if anim is None:
+        return
+    yield from anim.drivers
+    yield from get_fcurves_for_assigned_slot(obj)
+    if anim.use_nla:
+        for track in anim.nla_tracks:
+            if track.mute:
+                continue
+            for strip in track.strips:
+                if not strip.mute and strip.action is not None:
+                    yield from _action_slot_fcurves(obj, strip.action)
+    # A pose-only action leaves object channels at the last evaluated value
+    # of the previous clip. Use the same slots the sampler will actually bind.
+    for action in actions:
+        if action == anim.action:
+            continue
+        yield from _action_slot_fcurves(obj, action)
+
+
+def _curve_has_data(curve) -> bool:
+    if getattr(curve, 'driver', None) is not None:
+        return True
+    return bool(len(curve.keyframe_points) or len(curve.sampled_points) or len(curve.modifiers))
+
+
+def _object_channels(obj, *, static=False, actions=()):
+    """Snapshot individual channels so a zero scale never loses the rotation."""
+    channels = {path: list(getattr(obj, path)) for path in (*_TRANSFORM_PROPS, *_DELTA_DEFAULTS)}
+    if static:
+        # Animated components belong to the clip, not the rig placement.
+        # Leave unkeyed axes alone, including offsets on partially keyed rigs.
+        for curve in _placement_curves(obj, actions):
+            path, i = curve.data_path, curve.array_index
+            if path in channels and not curve.mute and _curve_has_data(curve) and 0 <= i < len(channels[path]):
+                channels[path][i] = obj.bl_rna.properties[path].default_array[i]
+    return channels
+
+
+def _set_channels(obj, channels):
+    for path, values in channels.items():
+        setattr(obj, path, values)
+
+
+def _sample_steps(
     eval_scene,
     eval_view_layer,
     get_depsgraph,
@@ -534,13 +617,14 @@ def _sample_action_packed(
     source_basis,
     dest_basis,
     slot_handle=None,
+    interactive=False,
 ):
     """Sample LOCAL basis from the evaluated hierarchy into compact float32 arrays.
 
     Returns ``(frames_f32, modes, locs, rots, scales)`` where:
-    - ``locs`` has shape ``(n_bones + 1, n_frames, 3)``
-    - ``rots`` has shape ``(n_bones + 1, n_frames, 4)`` (3 cols used for Euler)
-    - ``scales`` has shape ``(n_bones + 1, n_frames, 3)``
+    - ``locs`` has shape ``(n_bones, n_frames, 3)``
+    - ``rots`` has shape ``(n_bones, n_frames, 4)`` (3 cols used for Euler)
+    - ``scales`` has shape ``(n_bones, n_frames, 3)``
     """
     assign_action(source.animation_data, None)
     if source != dest:
@@ -548,8 +632,14 @@ def _sample_action_packed(
     _reset_pose(source)
     if source != dest:
         _reset_pose(dest)
-    source.matrix_basis = Matrix(source_basis)
-    dest.matrix_basis = Matrix(dest_basis)
+    if source != dest:
+        _set_channels(source, source_basis)
+    _set_channels(dest, dest_basis)
+    # Delta transforms are evaluated into the roots and removed after baking.
+    _set_channels(dest, _DELTA_DEFAULTS)
+    placement_inv = dest.matrix_basis.inverted_safe()
+    for path in _DELTA_DEFAULTS:
+        setattr(dest, path, dest_basis[path])
     _assign_driving_action(source, action, slot_handle)
 
     start, end = action_frame_range_safe(action)
@@ -560,10 +650,9 @@ def _sample_action_packed(
     frames_f32 = np.arange(start, end + 1, dtype=np.float32)
 
     n_bones = plan.n_bones
-    n_total = n_bones + 1
-    locs = np.zeros((n_total, n_frames, 3), dtype=np.float32)
-    rots = np.zeros((n_total, n_frames, 4), dtype=np.float32)
-    scales = np.ones((n_total, n_frames, 3), dtype=np.float32)
+    locs = np.zeros((n_bones, n_frames, 3), dtype=np.float32)
+    rots = np.zeros((n_bones, n_frames, 4), dtype=np.float32)
+    scales = np.ones((n_bones, n_frames, 3), dtype=np.float32)
     if plan.quat_indices:
         rots[plan.quat_indices, :, 0] = 1.0
     if plan.aa_indices:
@@ -576,42 +665,65 @@ def _sample_action_packed(
     modes = plan.modes
     in_order = plan.in_order
     has_parent = plan.has_parent
-    obj_mode = plan.obj_mode
+    # Keep the armature at its original placement. Move the evaluated pose into
+    # that space once, so Trans and independent roots (e.g. IK targets) follow
+    # object motion without applying it again to ordinary child channels.
+
+    def pose_offset(evaluated):
+        local = (evaluated.matrix_parent_inverse.inverted_safe() @ evaluated.matrix_local
+                 if has_parent else evaluated.matrix_world)
+        return placement_inv @ local
+
     frame_set = eval_scene.frame_set
 
     needs_override = (eval_scene != bpy.context.scene or eval_view_layer != bpy.context.view_layer)
-    override_cm = (
-        bpy.context.temp_override(scene=eval_scene, view_layer=eval_view_layer)
-        if needs_override else nullcontext()
-    )
+    def scene_override():
+        return (bpy.context.temp_override(scene=eval_scene, view_layer=eval_view_layer)
+                if needs_override else nullcontext())
+
+    # Never suspend with a temporary scene active: UI redraws can crash Blender.
+    def frame_batches():
+        deadline = time.perf_counter() + 0.04
+        frames = enumerate(frames_int)
+        while True:
+            with scene_override():
+                for fi, frame in frames:
+                    yield fi, frame
+                    if interactive and fi + 1 < n_frames and time.perf_counter() >= deadline:
+                        break
+                else:
+                    return
+            yield fi, None
+            deadline = time.perf_counter() + 0.04
 
     if plan.use_foreach_matrix:
         raw_all = np.empty((n_frames, n_bones, 16), dtype=np.float32)
         active_slow = plan.active_slow
         slow_mats = [[None] * n_frames for _ in active_slow] if active_slow else None
-        obj_mats = [None] * n_frames
+        offsets = np.empty((n_frames, 4, 4), dtype=np.float64)
 
-        with override_cm:
-            for fi, frame in enumerate(frames_int):
+        with closing(frame_batches()) as frames:
+            for fi, frame in frames:
+                if frame is None:
+                    yield None, (fi + 1) / n_frames
+                    continue
                 frame_set(frame)
                 evaluated = dest.evaluated_get(get_depsgraph())
                 ev_bones = evaluated.pose.bones
                 ev_bones.foreach_get('matrix', raw_all[fi].ravel())
+                offset = pose_offset(evaluated)
+                offsets[fi] = offset
                 if active_slow:
                     for si, bi in enumerate(active_slow):
                         bone = ev_bones[bi]
                         kwargs = {}
                         if bone.parent is not None:
                             kwargs = dict(
-                                parent_matrix=bone.parent.matrix,
+                                parent_matrix=offset @ bone.parent.matrix,
                                 parent_matrix_local=bone.parent.bone.matrix_local,
                             )
                         slow_mats[si][fi] = bone.bone.convert_local_to_pose(
-                            bone.matrix, bone.bone.matrix_local, invert=True, **kwargs)
-                obj_mats[fi] = (
-                    evaluated.matrix_parent_inverse.inverted_safe() @ evaluated.matrix_local
-                    if has_parent else evaluated.matrix_world.copy()
-                )
+                            offset @ bone.matrix, bone.bone.matrix_local, invert=True, **kwargs)
 
         # Blender's PoseBones.foreach_get('matrix', ...) writes column-major 4x4
         # floats; transpose the last two axes into standard row-major mathutils order.
@@ -627,7 +739,9 @@ def _sample_action_packed(
             fast_roots = plan.active_fast_roots
             if len(fast_roots):
                 root_slots = np.array([slot_of[int(bi)] for bi in fast_roots], dtype=np.intp)
-                basis_fast[:, root_slots] = plan.rest_rel_np[None, fast_roots] @ M[:, fast_roots]
+                basis_fast[:, root_slots] = (
+                    plan.rest_rel_np[None, fast_roots] @ offsets[:, None] @ M[:, fast_roots]
+                )
             fast_children = plan.active_fast_children
             if len(fast_children):
                 child_slots = np.array([slot_of[int(bi)] for bi in fast_children], dtype=np.intp)
@@ -695,11 +809,7 @@ def _sample_action_packed(
                 rots[bi, :, :sr.shape[1]] = sr
                 scales[bi] = ss
 
-        ol, orot, oscl = _decompose_sequence(obj_mats, obj_mode)
-        locs[n_bones] = ol
-        rots[n_bones, :, :orot.shape[1]] = orot
-        scales[n_bones] = oscl
-        return frames_f32, plan.all_modes, locs, rots, scales
+        return frames_f32, plan.modes, locs, rots, scales
 
     # Fallback path when bone order doesn't match or no fast bones exist.
     parent_idx = plan.parent_idx
@@ -707,7 +817,7 @@ def _sample_action_packed(
     rest_rel_inv = plan.rest_rel_inv
     fast_ok = plan.fast_ok
     active_indices = plan.active_indices
-    prev_euler = [None] * n_total
+    prev_euler = [None] * n_bones
     read_all = len(active_indices) == n_bones
     if not read_all:
         read_set = set(active_indices)
@@ -717,8 +827,11 @@ def _sample_action_packed(
                 read_set.add(pi)
         read_indices = sorted(read_set)
 
-    with override_cm:
-        for fi, frame in enumerate(frames_int):
+    with closing(frame_batches()) as frames:
+        for fi, frame in frames:
+            if frame is None:
+                yield None, (fi + 1) / n_frames
+                continue
             frame_set(frame)
             evaluated = dest.evaluated_get(get_depsgraph())
             ev_bones = evaluated.pose.bones
@@ -734,22 +847,24 @@ def _sample_action_packed(
                     for idx in read_indices:
                         raw[idx] = ev_bones[names[idx]].matrix
 
+            offset = pose_offset(evaluated)
             raw_inv = [None] * n_bones
             for bi in active_indices:
                 pi = parent_idx[bi]
                 if pi < 0:
+                    root_mat = offset @ raw[bi]
                     if fast_ok[bi]:
-                        mat = rest_inv[bi] @ raw[bi]
+                        mat = rest_inv[bi] @ root_mat
                     else:
                         bone = ev_bones[bi] if in_order else ev_bones[names[bi]]
                         kwargs = {}
                         if bone.parent is not None:
                             kwargs = dict(
-                                parent_matrix=bone.parent.matrix,
+                                parent_matrix=offset @ bone.parent.matrix,
                                 parent_matrix_local=bone.parent.bone.matrix_local,
                             )
                         mat = bone.bone.convert_local_to_pose(
-                            raw[bi], bone.bone.matrix_local, invert=True, **kwargs)
+                            root_mat, bone.bone.matrix_local, invert=True, **kwargs)
                 elif fast_ok[bi]:
                     pinv = raw_inv[pi]
                     if pinv is None:
@@ -792,36 +907,6 @@ def _sample_action_packed(
                     rots[bi, fi, 1] = eu.y
                     rots[bi, fi, 2] = eu.z
 
-            omat = (
-                evaluated.matrix_parent_inverse.inverted_safe() @ evaluated.matrix_local
-                if has_parent else evaluated.matrix_world
-            )
-            loc, quat, scl = omat.decompose()
-            locs[n_bones, fi, 0] = loc.x
-            locs[n_bones, fi, 1] = loc.y
-            locs[n_bones, fi, 2] = loc.z
-            scales[n_bones, fi, 0] = scl.x
-            scales[n_bones, fi, 1] = scl.y
-            scales[n_bones, fi, 2] = scl.z
-            if obj_mode == 'QUATERNION':
-                rots[n_bones, fi, 0] = quat.w
-                rots[n_bones, fi, 1] = quat.x
-                rots[n_bones, fi, 2] = quat.y
-                rots[n_bones, fi, 3] = quat.z
-            elif obj_mode == 'AXIS_ANGLE':
-                axis, angle = quat.to_axis_angle()
-                rots[n_bones, fi, 0] = angle
-                rots[n_bones, fi, 1] = axis.x
-                rots[n_bones, fi, 2] = axis.y
-                rots[n_bones, fi, 3] = axis.z
-            else:
-                prev = prev_euler[n_bones]
-                eu = quat.to_euler(obj_mode, prev) if prev is not None else quat.to_euler(obj_mode)
-                prev_euler[n_bones] = eu
-                rots[n_bones, fi, 0] = eu.x
-                rots[n_bones, fi, 1] = eu.y
-                rots[n_bones, fi, 2] = eu.z
-
     if n_frames > 1 and plan.quat_indices:
         q = rots[plan.quat_indices]
         dots = np.einsum('qfi,qfi->qf', q[:, :-1], q[:, 1:])
@@ -829,7 +914,7 @@ def _sample_action_packed(
         q[:, 1:] *= flips[:, :, None]
         rots[plan.quat_indices] = q
 
-    return frames_f32, plan.all_modes, locs, rots, scales
+    return frames_f32, plan.modes, locs, rots, scales
 
 
 def _unpack_packed_result(frames, modes, locs, rots, scales):
@@ -881,29 +966,24 @@ def _build_bone_write_specs(dest, names):
     for name in names:
         prefix = dest.pose.bones[name].path_from_id() + '.'
         specs.append((name, prefix + 'location', prefix, prefix + 'scale'))
-    specs.append(('Object Transforms', 'location', '', 'scale'))
     return specs
 
 
-def _action_keyed_channels(action) -> tuple[set[str], bool]:
-    """Return ``(keyed_bone_names, has_object_transform_keys)`` for ``action``."""
+def _action_keyed_bones(action) -> set[str]:
+    """Source pose bones with transform animation."""
     from ..fcurve_compat import get_all_action_fcurves
 
     bones: set[str] = set()
-    obj_keyed = False
     if action is None:
-        return bones, obj_keyed
+        return bones
     for fc in get_all_action_fcurves(action, id_type='OBJECT'):
         if not (len(fc.keyframe_points) or len(fc.sampled_points) or len(fc.modifiers)):
             continue
         path = fc.data_path or ''
-        if path in _TRANSFORM_PROPS:
-            obj_keyed = True
-            continue
         match = _BONE_PATH_RE.match(path)
         if match is not None and match.group(2) in _TRANSFORM_PROPS:
             bones.add(match.group(1).replace('\\"', '"').replace('\\\\', '\\'))
-    return bones, obj_keyed
+    return bones
 
 
 def _build_dest_source_bone_map(source, dest) -> dict[str, set[str]]:
@@ -968,7 +1048,7 @@ def _channel_is_rest(mode: str, loc, rot, scale, tol: float = _REST_CHANNEL_EPS)
 
 
 def _write_action(dest, name, names, result, fake_user, interpolation, write_specs=None,
-                  keyed_bones=None, keep_object_transforms=False):
+                  keyed_bones=None, live_helpers=()):
     frames, modes, channels = result
     action = bpy.data.actions.new(name)
     try:
@@ -977,18 +1057,15 @@ def _write_action(dest, name, names, result, fake_user, interpolation, write_spe
         if write_specs is None:
             write_specs = _build_bone_write_specs(dest, names)
 
-        n_bones = len(names)
+        selected = list(zip(write_specs, modes, channels))
         if keyed_bones is not None:
-            selected = []
-            for idx, (spec, mode, ch) in enumerate(zip(write_specs, modes, channels)):
-                if idx < n_bones:
-                    keep = (names[idx] in keyed_bones) or not _channel_is_rest(mode, *ch)
-                else:
-                    keep = keep_object_transforms or not _channel_is_rest(mode, *ch)
-                if keep:
-                    selected.append((spec, mode, ch))
-        else:
-            selected = list(zip(write_specs, modes, channels))
+            selected = [(spec, mode, ch) for spec, mode, ch in selected
+                        if spec[0] in keyed_bones or not _channel_is_rest(mode, *ch)]
+
+        if live_helpers:
+            # The solver must evaluate from the control keys, not a second
+            # set of keys copied from its own evaluated output.
+            selected = [entry for entry in selected if entry[0][0] not in live_helpers]
 
         if _write_channel is not _DEFAULT_WRITE_CHANNEL:
             # Preserve monkeypatch hook used by rollback tests.
@@ -1077,7 +1154,22 @@ def _open_worker_output(path):
     return path.open('rb')
 
 
-def _parallel_samples(context, source, dest, actions, names, bases, slots, progress, cancelled=lambda: False):
+def _worker_ik_properties():
+    """Mirror the registered driver inputs without loading UI callbacks in workers."""
+    if not hasattr(bpy, 'types'):
+        return {}
+    return {
+        owner.__name__: {
+            prop.identifier: (prop.type, prop.default)
+            for prop in owner.bl_rna.properties
+            if prop.identifier.startswith(('sub_use_ik', 'sub_ik_'))
+            and prop.type in {'FLOAT', 'BOOLEAN'} and not prop.is_array
+        }
+        for owner in (bpy.types.Armature, bpy.types.Bone)
+    }
+
+
+def _parallel_samples(context, source, dest, actions, names, bases, slots, progress, cancelled=lambda: False, interactive=False):
     """Yield sampled arrays; subprocesses each own an independent dependency graph.
 
     Returning early (on ``cancelled``) terminates the workers; clips they had
@@ -1097,11 +1189,13 @@ def _parallel_samples(context, source, dest, actions, names, bases, slots, progr
                 filepath=str(snapshot), copy=True, check_existing=False, compress=False)
         except TypeError:
             bpy.ops.wm.save_as_mainfile(filepath=str(snapshot), copy=True, check_existing=False)
+        ik_properties = _worker_ik_properties()
         jobs = []
         try:
             for index in range(workers):
                 indices = list(range(index, len(actions), workers))
-                manifest = dict(source=source.name, dest=dest.name, bones=names,
+                manifest = dict(source=source.name, dest=dest.name, bones=names, interactive=interactive,
+                                snapshot=str(snapshot), ik_properties=ik_properties,
                                 bases=bases, scene=context.scene.name,
                                 view_layer=context.view_layer.name,
                                 actions=[dict(index=i, name=actions[i].name, slot=slots[i]) for i in indices])
@@ -1110,7 +1204,7 @@ def _parallel_samples(context, source, dest, actions, names, bases, slots, progr
                 log = open(directory / f'worker-{index}.log', 'w', encoding='utf-8')
                 command = [bpy.app.binary_path, '--background', '--threads',
                            str(max(1, cpu_count // workers)),
-                           '--factory-startup', str(snapshot), '--python-exit-code', '1', '--python', str(worker),
+                           '--factory-startup', '--python-exit-code', '1', '--python', str(worker),
                            '--', str(config)]
                 try:
                     process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT,
@@ -1120,6 +1214,7 @@ def _parallel_samples(context, source, dest, actions, names, bases, slots, progr
                     raise
                 jobs.append((process, log))
             pending = set(range(len(actions)))
+            partial = {}
             while pending:
                 if cancelled():
                     return
@@ -1155,8 +1250,9 @@ def _parallel_samples(context, source, dest, actions, names, bases, slots, progr
                             result = (frames, modes, channels)
                     produced_any = True
                     pending.remove(index)
+                    partial.pop(index, None)
                     yield index, result
-                    progress((len(actions) - len(pending)) / len(actions))
+                    progress((len(actions) - len(pending) + sum(partial.values())) / len(actions))
                 if pending and all_exited:
                     details = []
                     for process, log in jobs:
@@ -1168,9 +1264,23 @@ def _parallel_samples(context, source, dest, actions, names, bases, slots, progr
                                        + '\n'.join(details))
                 if pending and not produced_any:
                     # Keeps the badge current while the workers run.
-                    progress((len(actions) - len(pending)) / len(actions))
-                    time.sleep(0.01)
+                    if interactive:
+                        for worker_index in range(workers):
+                            path = directory / f'job-{worker_index}.progress'
+                            try:
+                                index_text, fraction_text = path.read_text(encoding='ascii').split()
+                                index, fraction = int(index_text), float(fraction_text)
+                            except (OSError, ValueError):
+                                continue  # A worker may still be writing this update.
+                            if index in pending and 0 < fraction < 1:
+                                partial[index] = max(partial.get(index, 0), fraction)
+                        yield None, sum(partial.values())
+                    else:
+                        progress((len(actions) - len(pending)) / len(actions))
+                        time.sleep(0.01)
             for process, _ in jobs:
+                while interactive and process.poll() is None:
+                    yield None, None
                 if process.wait() != 0:
                     raise RuntimeError('Blender bake worker failed during shutdown')
         finally:
@@ -1193,22 +1303,93 @@ def _should_use_workers(actions, parallel: bool) -> bool:
     return False
 
 
-def _live_samples(context, source, dest, actions, names, bases, slots):
+def _live_samples(context, source, dest, actions, names, bases, slots, interactive=False):
     """Yield sampled arrays in-process using a shared plan and lightweight eval scene."""
     plan = _RigSamplePlan(source, dest, names)
     with _evaluation_scene(context, source, dest) as (eval_scene, eval_vl, get_dg):
         for i, action in enumerate(actions):
-            packed = _sample_action_packed(
+            packed = yield from _sample_steps(
                 eval_scene, eval_vl, get_dg, source, dest, action, plan,
-                bases[0], bases[1], slots[i],
+                bases[0], bases[1], slots[i], interactive=interactive,
             )
             yield i, _unpack_packed_result(*packed)
 
 
-def bake_visual_actions(context, source, dest, actions, fake_user_new=True,
+def is_rig_ik_constraint(armature, owner, constraint):
+    """Keep the rig's solver and outputs, never the links to the motion source."""
+    if owner == armature:
+        return False
+    if constraint.type == 'LIMIT_LOCATION' and owner.name.startswith('BL_SUB_IK_'):
+        return True
+    target = getattr(constraint, 'target', None)
+    rig_owned = target == armature or (target is not None and target.get('sub_floor_owner') == armature)
+    if not rig_owned:
+        return False
+    if constraint.name == 'SUB Floor Body Height':
+        return True
+    # Bulk IK accepts arbitrary FK names. Its rotation outputs are identified
+    # by the control on this rig, not by the name of the constrained bone.
+    if constraint.type == 'COPY_ROTATION' and re.fullmatch(r'(?:Foot|Hand)IK[LR]\d*(?:\.\d{3})?', constraint.subtarget):
+        return True
+    return (owner.name.startswith('BL_SUB_IK_') or constraint.name.startswith('SUB IK ')
+            or constraint.type in {'IK', 'SPLINE_IK'}
+            or getattr(constraint, 'subtarget', '').startswith('BL_SUB_IK_'))
+
+
+def _stored_ik_prop_info(armature):
+    """Return (data_path_set, [(pose_bone, prop_name), ...]) for matched Smash IK custom properties."""
+    from ...rig.ik import ik_channels
+    paths = set()
+    props = []
+    for pb in armature.pose.bones:
+        owner = ik_channels.store_owner(armature, pb)
+        if owner is not None:
+            for _attr, _size, prop in ik_channels.stored_channels(pb):
+                paths.add(owner.path_from_id() + '["' + bpy.utils.escape_identifier(prop) + '"]')
+                props.append((owner, prop))
+        if ik_channels.POLE_ANGLE_PROP in pb:
+            paths.add(pb.path_from_id() + '["' + ik_channels.POLE_ANGLE_PROP + '"]')
+            props.append((pb, ik_channels.POLE_ANGLE_PROP))
+    return paths, props
+
+
+def _copy_fcurves(src_action, dst_action, dest, data_paths):
+    """Copy matching F-curves (e.g. stored Smash IK properties) onto a baked action."""
+    if not data_paths:
+        return
+    is_legacy = uses_legacy_action_fcurves(dst_action)
+    if is_legacy:
+        dst_fcurves = dst_action.fcurves
+    else:
+        dst_fcurves = _get_or_create_channelbag(
+            dst_action, id_type='OBJECT', ensure=True, slot_name=dest.name
+        ).fcurves
+    for src_fc in _action_slot_fcurves(dest, src_action):
+        if src_fc.data_path not in data_paths or not _curve_has_data(src_fc):
+            continue
+        points = src_fc.keyframe_points
+        if not points:
+            continue
+        dst_fc = dst_fcurves.new(data_path=src_fc.data_path, index=src_fc.array_index)
+        n = len(points)
+        dst_fc.keyframe_points.add(n)
+        coords = np.empty(n * 2, dtype=np.float32)
+        points.foreach_get('co', coords)
+        dst_fc.keyframe_points.foreach_set('co', coords)
+        interps = np.empty(n, dtype=np.int32)
+        points.foreach_get('interpolation', interps)
+        dst_fc.keyframe_points.foreach_set('interpolation', interps)
+        dst_fc.update()
+
+
+def bake_visual_actions(*args, **kwargs):
+    return run_bake_steps(bake_visual_steps(*args, **kwargs))
+
+
+def bake_visual_steps(context, source, dest, actions, fake_user_new=True,
                         clear_users_old=True, bone_names=None, interp_name='LINEAR',
                         parallel=True, log_label='Bake Visual', use_retarget_clean=True,
-                        skip_unkeyed=False):
+                        skip_unkeyed=False, interactive=False, keep_ik_bones=False):
     """Both UI bake modes share this transactional, complete visual bake."""
     del use_retarget_clean, bone_names
     actions = list(dict.fromkeys(actions))
@@ -1216,39 +1397,45 @@ def bake_visual_actions(context, source, dest, actions, fake_user_new=True,
         return []
     # Full hierarchy, including helpers: any bone may influence a user constraint.
     names = [bone.name for bone in dest.pose.bones]
+    live_helpers = {name for name in names if keep_ik_bones and name.startswith('BL_SUB_IK_')}
+    stored_ik_paths, stored_ik_props = _stored_ik_prop_info(dest) if (keep_ik_bones and source == dest) else (set(), [])
+    saved_ik_prop_values = [(owner, prop, list(owner[prop]) if hasattr(owner[prop], '__len__') and not isinstance(owner[prop], str) else owner[prop])
+                            for owner, prop in stored_ik_props if prop in owner]
     if not names:
         raise RuntimeError('Destination armature has no pose bones')
     for obj in {source, dest}:
         obj.animation_data_create()
     objects = list(dict.fromkeys((source, dest)))
     states = [(obj, obj.animation_data.action, getattr(obj.animation_data, 'action_slot', None),
-               obj.matrix_basis.copy(), [pb.matrix_basis.copy() for pb in obj.pose.bones]) for obj in objects]
+               _object_channels(obj), [pb.matrix_basis.copy() for pb in obj.pose.bones]) for obj in objects]
     frame, subframe = context.scene.frame_current, context.scene.frame_subframe
-    bases = [list(map(list, obj.matrix_basis)) for obj in (source, dest)]
+    source_base = _object_channels(source, static=True, actions=actions)
+    bases = [source_base, source_base if source == dest else _object_channels(dest, static=True)]
     write_specs = _build_bone_write_specs(dest, names)
     if skip_unkeyed:
         dest_source_map = _build_dest_source_bone_map(source, dest)
         action_keyed_meta = []
         for act in actions:
-            src_bones, src_obj_keyed = _action_keyed_channels(act)
+            src_bones = _action_keyed_bones(act)
             dest_keyed = {
                 dest_name for dest_name, drivers in dest_source_map.items()
                 if drivers & src_bones
             }
-            action_keyed_meta.append((dest_keyed, src_obj_keyed))
+            action_keyed_meta.append(dest_keyed)
     else:
         # Complete clips: every bone is written, rest keys included.
-        action_keyed_meta = [(None, False)] * len(actions)
+        action_keyed_meta = [None] * len(actions)
     original_names = [action.name for action in actions]
     original_fake = [action.use_fake_user for action in actions]
     slots = [getattr(source.animation_data, 'action_slot_handle', None)
              if source.animation_data.action == action else None for action in actions]
-    use_workers = _should_use_workers(actions, parallel)
+    has_floor_contact = bool(getattr(getattr(dest, 'sub_floor_contact', None), 'enabled', False))
+    use_workers = (not has_floor_contact) and _should_use_workers(actions, parallel)
     baked = {}
     success = False
     cancelled = False
     from ...core.progress import Progress
-    badge = Progress(context, total=len(actions), label=log_label, cancellable=True)
+    badge = Progress(context, total=len(actions), label=log_label, cancellable=True, modal=interactive)
     badge.__enter__()
     try:
         with _suspend_addon_handlers():
@@ -1257,22 +1444,38 @@ def bake_visual_actions(context, source, dest, actions, fake_user_new=True,
             for action, name in zip(actions, original_names):
                 action.name = name + '_old'
                 action.use_fake_user = True
+            if interactive:
+                badge.update(0, 'Starting workers' if use_workers else original_names[0])
+                yield badge
+                if badge.cancel_requested:
+                    return []
             progress = badge.set_fraction
             if use_workers:
                 samples = _parallel_samples(context, source, dest, actions, names, bases, slots, progress,
-                                            lambda: badge.cancel_requested)
+                                            lambda: badge.cancel_requested, interactive=interactive)
             else:
-                samples = _live_samples(context, source, dest, actions, names, bases, slots)
+                samples = _live_samples(context, source, dest, actions, names, bases, slots, interactive=interactive)
             try:
                 for index, result in samples:
-                    dest_keyed, src_obj_keyed = action_keyed_meta[index]
+                    if index is None:
+                        if result is not None:
+                            item = 'Sampling actions' if use_workers else original_names[len(baked)]
+                            badge.update(len(baked) + result, item)
+                        yield badge
+                        if badge.cancel_requested:
+                            break
+                        continue
                     baked[index] = _write_action(
                         dest, original_names[index], names, result,
                         fake_user_new, interp_name, write_specs=write_specs,
-                        keyed_bones=dest_keyed,
-                        keep_object_transforms=src_obj_keyed,
+                        keyed_bones=action_keyed_meta[index],
+                        live_helpers=live_helpers,
                     )
-                    progress(len(baked) / len(actions))
+                    if stored_ik_paths:
+                        _copy_fcurves(actions[index], baked[index], dest, stored_ik_paths)
+                    badge.update(max(badge.done, len(baked)), original_names[index])
+                    if interactive:
+                        yield badge
                     # Esc keeps every clip already baked and stops before the next.
                     if badge.cancel_requested:
                         break
@@ -1284,6 +1487,7 @@ def bake_visual_actions(context, source, dest, actions, fake_user_new=True,
             # Nothing finished before the cancel: roll back exactly as on failure.
             success = bool(baked)
     finally:
+        badge.__exit__(None, None, None)
         if success and cancelled:
             # Unbaked originals get their names back, as if never touched.
             for index, (action, name, fake) in enumerate(zip(actions, original_names, original_fake)):
@@ -1300,10 +1504,14 @@ def bake_visual_actions(context, source, dest, actions, fake_user_new=True,
             assign_action(obj.animation_data, action)
             if slot is not None and action is not None:
                 obj.animation_data.action_slot = slot
-            obj.matrix_basis = basis
+            _set_channels(obj, basis)
             for bone, matrix in zip(obj.pose.bones, pose):
                 bone.matrix_basis = matrix
-        if success:
+        for owner, prop, value in saved_ik_prop_values:
+            owner[prop] = value
+        if success and not cancelled:
+            _set_channels(dest, bases[1])
+            _set_channels(dest, _DELTA_DEFAULTS)
             if clear_users_old and source != dest:
                 assign_action(source.animation_data, None)
                 _reset_pose(source)
@@ -1313,13 +1521,13 @@ def bake_visual_actions(context, source, dest, actions, fake_user_new=True,
             # them, but never apply them a second time over the baked keys.
             for owner in [dest, *dest.pose.bones]:
                 for constraint in owner.constraints:
+                    if keep_ik_bones and is_rig_ik_constraint(dest, owner, constraint):
+                        continue
                     constraint.mute = True
             dest.animation_data.use_nla = False
-            dest.delta_location = (0, 0, 0)
-            dest.delta_rotation_euler = (0, 0, 0)
-            dest.delta_rotation_quaternion = (1, 0, 0, 0)
-            dest.delta_scale = (1, 1, 1)
             for driver in dest.animation_data.drivers:
+                if keep_ik_bones and driver.data_path.startswith('pose.bones["BL_SUB_IK_'):
+                    continue
                 if driver.data_path.rsplit('.', 1)[-1] in {
                     'location', 'rotation_euler', 'rotation_quaternion',
                     'rotation_axis_angle', 'scale', 'delta_location',
@@ -1328,7 +1536,6 @@ def bake_visual_actions(context, source, dest, actions, fake_user_new=True,
                     driver.mute = True
         context.scene.frame_set(frame, subframe=subframe)
         context.view_layer.update()
-        badge.__exit__(None, None, None)
     print(f'{log_label}: baked {len(baked)} actions using ' + ('Blender worker processes' if use_workers else 'live evaluation')
           + (f' (cancelled, {len(actions) - len(baked)} not baked)' if cancelled else ''))
     return [(actions[i], baked[i]) for i in sorted(baked)]
@@ -1339,7 +1546,7 @@ def bake_visible_actions(context, source_armature, dest_armature, actions_to_bak
                          skip_unkeyed=False):
     pairs = bake_visual_actions(context, source_armature, dest_armature, actions_to_bake,
                                 fake_user_new=fake_user_new, clear_users_old=clear_users_old,
-                                log_label='Bake Visible', skip_unkeyed=skip_unkeyed)
+                                log_label='Bake Visible', skip_unkeyed=skip_unkeyed, keep_ik_bones=keep_ik_bones)
     return len(pairs)
 
 

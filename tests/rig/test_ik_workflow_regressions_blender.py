@@ -207,6 +207,34 @@ iterator.close()
 assert obj.animation_data.action == original
 assert mutes == [c.mute for pb in obj.pose.bones for c in pb.constraints]
 compare(matched,capture(),'cancelled export preserves IK')
+# Interactive batches also yield while the live IK rig is being sampled.
+with tempfile.TemporaryDirectory() as folder:
+    output = Path(folder) / 'sample.nuanmb'
+    interactive = SimpleNamespace(report=reporter.report, _batch_timer=object())
+    iterator = export.export_model_anim_fast_steps(
+        bpy.context, interactive, obj, str(output), True, False, False, 1, 5)
+    assert next(iterator) == 0.0
+    assert next(iterator) == 0.1
+    assert obj.animation_data.action == original
+    iterator.close()
+    assert not output.exists()
+    assert obj.animation_data.action == original
+    assert mutes == [c.mute for pb in obj.pose.bones for c in pb.constraints]
+    compare(matched, capture(), 'interrupted sampling preserves IK')
+    for step in export.export_model_anim_fast_steps(
+            bpy.context, interactive, obj, str(output), True, False, False, 1, 5):
+        pass
+    reference = Path(folder) / 'reference.nuanmb'
+    export.export_model_anim_fast(bpy.context, reporter, obj, str(reference), True, False, False, 1, 5)
+    assert output.read_bytes() == reference.read_bytes()
+    # Direct rig samples must match the older round trip through dense F-curves.
+    rig_export = importlib.import_module(MODULE + '.source.rig.rig_export')
+    with rig_export.temporary_rig_bake(bpy.context, obj, 1, 5, include_material=False):
+        for step in export._export_model_anim_fast_steps(
+                bpy.context, reporter, obj, str(reference), True, False, False, 1, 5):
+            pass
+    assert output.read_bytes() == reference.read_bytes()
+    compare(matched, capture(), 'interactive export preserves IK')
 # The regular bake and bulk bake must key identical FK channels.
 with apply.temporary_export_bake(bpy.context,obj,1,5):
     regular_curves = {(fc.data_path,fc.array_index): [fc.evaluate(f) for f in range(1,6)]

@@ -901,11 +901,16 @@ class SUB_OP_ik_pin(Operator):
         return {'FINISHED'}
 
 
-def draw(layout, context, arm):
+def draw(layout, context, arm, *, flat=False):
+    """Pin in Place controls. ``flat`` skips the box and title, for callers that
+    supply their own collapsible section header."""
     if arm is None or arm.type != 'ARMATURE':
         return
-    box = layout.box()
-    box.label(text='Pin in Place', icon='PINNED')
+    if flat:
+        box = layout.column()
+    else:
+        box = layout.box()
+        box.label(text='Pin in Place', icon='PINNED')
     frame = context.scene.frame_current
     selected = [pb for pb in (getattr(context, 'selected_pose_bones', None) or [])
                 if pb.id_data == arm]

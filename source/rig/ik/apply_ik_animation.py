@@ -2,7 +2,8 @@ import bpy
 import math
 from contextlib import contextmanager
 
-from ...anim.fcurve_compat import get_all_action_fcurves, remove_fcurve
+from ...anim.fcurve_compat import get_all_action_fcurves, remove_fcurve, slot_curves
+from .bake_transaction import BakeTransaction
 from ...core.blender_compat import set_pose_bone_select
 
 
@@ -170,9 +171,29 @@ def action_bake_frame_range(action, scene, slot=None):
     return int(scene.frame_start), int(scene.frame_end)
 
 
+def _active_nla_strips(anim):
+    """Return contributing NLA strips, respecting track solo state."""
+    if anim is None:
+        return []
+    tracks = list(anim.nla_tracks)
+    solo = [track for track in tracks if track.is_solo]
+    active_tracks = solo if solo else [track for track in tracks if not track.mute]
+    return [strip for track in active_tracks for strip in track.strips
+            if not strip.mute and strip.action]
+
+
 def _action_frame_range(armature_object, scene):
     from ...anim.layers import anim_layers_compat
 
+    if anim_layers_compat.anim_layers_enabled(armature_object):
+        bounds = []
+        for action in anim_layers_compat.stack_actions(armature_object, contributing_only=True):
+            for fc in get_all_action_fcurves(action, id_type='OBJECT'):
+                if len(fc.keyframe_points) or len(fc.sampled_points):
+                    bounds.append(fc.range())
+        if bounds:
+            return math.floor(min(r[0] for r in bounds)), math.ceil(max(r[1] for r in bounds))
+        return int(scene.frame_start), int(scene.frame_end)
     action, slot = anim_layers_compat.viewport_driving_action(armature_object)
     return action_bake_frame_range(action, scene, slot)
 
@@ -242,6 +263,7 @@ def bake_ik_driven_fk_visual(
     frame_end,
     limbs=None,
     clear_constraints=True,
+    preserve_subframes=False,
 ):
     """Bake the live viewport pose with Visual keying (same as manual key-all).
 
@@ -251,7 +273,8 @@ def bake_ik_driven_fk_visual(
     """
     if armature_object.data.get("sub_independent_ik"):
         from .ik_channels import bake
-        return bake(context, armature_object, fk_bone_names, frame_start, frame_end, clear_constraints)
+        return bake(context, armature_object, fk_bone_names, frame_start, frame_end, clear_constraints,
+                    preserve_subframes=preserve_subframes)
     from ...anim.layers import anim_layers_compat
     from ..create_animation_rig import _iter_limb_ik_constraints, unmute_all_ik_fk_fcurves
 
@@ -324,7 +347,8 @@ def bake_ik_driven_fk_visual(
         unmute_all_ik_fk_fcurves(armature_object)
 
 
-def bake_action_visual(context, armature_object, frame_start, frame_end, bone_names=None, clear_constraints=False):
+def bake_action_visual(context, armature_object, frame_start, frame_end, bone_names=None, clear_constraints=False,
+                       preserve_subframes=False):
     """Bake listed (or default limb) bones 1:1 — never the whole rig."""
     limbs = present_ik_limbs(armature_object) or "BOTH"
     if bone_names is None:
@@ -337,6 +361,7 @@ def bake_action_visual(context, armature_object, frame_start, frame_end, bone_na
         frame_end,
         limbs=limbs,
         clear_constraints=clear_constraints,
+        preserve_subframes=preserve_subframes,
     )
 
 
@@ -361,11 +386,11 @@ def remove_constraints_from_bones(armature_object, bone_names):
     remove_ik_constraints_from_bones(armature_object, bone_names)
 
 
-def remove_ik_fcurves_from_action(action, ik_bone_names):
+def remove_ik_fcurves_from_action(action, ik_bone_names, slot=None):
     if not action or not ik_bone_names:
         return 0
 
-    fcurves = get_all_action_fcurves(action)
+    fcurves = slot_curves(action, slot)
     to_remove = []
     for fcurve in fcurves:
         path = fcurve.data_path or ""
@@ -403,10 +428,72 @@ def delete_ik_bones_from_armature(armature_object):
     return ik_bone_names
 
 
-def bake_and_clean_current_action(context, armature_object, leg_bone_map=None, remove_ik_rig=True, limbs=None):
+def bake_and_clean_current_action(context, armature_object, leg_bone_map=None, remove_ik_rig=True,
+                                  limbs=None, *, bake_exo=False, preserve_subframes=False):
     """Bake the viewport limb pose onto FK bones, then optionally strip the IK rig."""
     from ...anim.layers import anim_layers_compat
-    from ..create_animation_rig import _iter_armature_actions, _remove_ik_fk_switch_keys, _remove_ik_influence_drivers, pause_ik_fk_mute_sync, unmute_all_ik_fk_fcurves
+    from .. import exo_bake
+    anim = armature_object.animation_data
+    strips = []
+    if (anim and anim.use_nla and armature_object.data.get('sub_independent_ik')
+            and not anim_layers_compat.anim_layers_enabled(armature_object)):
+        if anim.use_tweak_mode:
+            raise RuntimeError("Exit NLA tweak mode before baking IK")
+        strips = _active_nla_strips(anim)
+    with BakeTransaction() as transaction:
+        if strips and not anim.action:
+            # Sample the evaluated strip stack in scene time. Write only the
+            # baked bones to a new action above it, preserving the source clips.
+            from ...anim.fcurve_compat import writable_bake_curves
+            from ...core.blender_compat import assign_action
+            transaction.watch(None, None, owner=armature_object)
+            names = collect_fk_bone_names(armature_object, limbs=limbs)
+            paths = {armature_object.pose.bones[n].path_from_id(prop) for n in names
+                     for prop in ('location', 'rotation_euler', 'rotation_quaternion', 'rotation_axis_angle', 'scale')}
+            for strip in strips:
+                writable_bake_curves(
+                    armature_object, paths,
+                    source=slot_curves(strip.action, strip.action_slot),
+                    check_mute=False,
+                )
+            start = math.floor(min(strip.frame_start for strip in strips))
+            end = math.ceil(max(strip.frame_end for strip in strips))
+            assign_action(anim, bpy.data.actions.new(armature_object.name + ' Baked FK'))
+            anim.action_blend_type = 'REPLACE'
+            anim.action_influence = 1.0
+            anim.action_extrapolation = 'HOLD'
+        elif strips and anim.action:
+            if anim.action_blend_type != 'REPLACE' or abs(anim.action_influence - 1.0) > 1e-6:
+                raise RuntimeError(
+                    "Set the active action's NLA blend mode to Replace (influence 1.0) before baking over NLA strips"
+                )
+            transaction.watch(anim.action, anim.action_slot, owner=armature_object)
+            bounds = [(strip.frame_start, strip.frame_end) for strip in strips]
+            for fc in slot_curves(anim.action, anim.action_slot):
+                if len(fc.keyframe_points) or len(fc.sampled_points):
+                    bounds.append(fc.range())
+            start = math.floor(min(r[0] for r in bounds))
+            end = math.ceil(max(r[1] for r in bounds))
+        else:
+            transaction.watch(*anim_layers_compat.viewport_driving_action(armature_object), owner=armature_object)
+            start, end = _action_frame_range(armature_object, context.scene)
+        if bake_exo:
+            exo_bake.bake_exo_bones(context, armature_object, start, end, mute_constraints=False,
+                                    strict=True, live_nla=bool(strips), strips=strips,
+                                    preserve_subframes=preserve_subframes)
+        result = _bake_and_clean(context, armature_object, leg_bone_map, remove_ik_rig, limbs, start, end, strips,
+                                 preserve_subframes=preserve_subframes)
+        if bake_exo:
+            exo_bake.mute_exo_constraints(armature_object)
+            context.view_layer.update()
+        transaction.commit()
+        return result
+
+
+def _bake_and_clean(context, armature_object, leg_bone_map, remove_ik_rig, limbs, start, end, strips,
+                    preserve_subframes=False):
+    from ...anim.layers import anim_layers_compat
+    from ..create_animation_rig import _remove_ik_fk_switch_keys, _remove_ik_influence_drivers, pause_ik_fk_mute_sync, unmute_all_ik_fk_fcurves
 
     limbs = limbs or present_ik_limbs(armature_object)
     if not limbs:
@@ -415,8 +502,8 @@ def bake_and_clean_current_action(context, armature_object, leg_bone_map=None, r
     if armature_object.data.get('sub_independent_ik'):
         from . import ik_channels
         names = collect_fk_bone_names(armature_object, limbs=limbs)
-        start, end = _action_frame_range(armature_object, context.scene)
-        count = ik_channels.bake(context, armature_object, names, start, end)
+        count = ik_channels.bake(context, armature_object, names, start, end, strips=strips,
+                                 preserve_subframes=preserve_subframes)
         removed = ik_channels.remove(context, armature_object, limbs) if remove_ik_rig else []
         return count, removed
 
@@ -441,8 +528,9 @@ def bake_and_clean_current_action(context, armature_object, leg_bone_map=None, r
         )
 
         removed_fcurves = 0
-        for action in _iter_armature_actions(armature_object):
-            removed_fcurves += remove_ik_fcurves_from_action(action, ik_bone_names)
+        action, slot = anim_layers_compat.viewport_driving_action(armature_object)
+        if action:
+            removed_fcurves += remove_ik_fcurves_from_action(action, ik_bone_names, slot)
 
         _remove_ik_fk_switch_keys(armature_object)
         _remove_ik_influence_drivers(armature_object)
@@ -476,6 +564,11 @@ class SUB_OP_apply_ik_animation_operator(bpy.types.Operator):
         description="Key the helper-constraint pose of the H_Exo_ bones, then mute those constraints",
         default=False,
     )
+    preserve_subframes: bpy.props.BoolProperty(
+        name="Preserve Subframes",
+        description="Insert subframe keys for slow-motion, motion blur, or scaled NLA playback (slower; not needed for .nuanmb export)",
+        default=False,
+    )
 
     def invoke(self, context, event):
         from ..exo_bake import has_exo_bones
@@ -485,6 +578,7 @@ class SUB_OP_apply_ik_animation_operator(bpy.types.Operator):
     def draw(self, context):
         from ..exo_bake import draw_exo_toggle
         self.layout.prop(self, "limbs")
+        self.layout.prop(self, "preserve_subframes")
         draw_exo_toggle(self.layout, self, context.object)
 
     def execute(self, context):
@@ -494,17 +588,16 @@ class SUB_OP_apply_ik_animation_operator(bpy.types.Operator):
             self.report({"ERROR"}, "No armature selected. Please select an armature in Object Mode.")
             return {"CANCELLED"}
 
-        from .. import exo_bake
-        if self.bake_exo and exo_bake.has_exo_bones(armature_object):
-            start, end = _action_frame_range(armature_object, context.scene)
-            exo_bake.bake_exo_bones(context, armature_object, start, end)
-
-        removed_fcurves, _ik_bone_names = bake_and_clean_current_action(
-            context,
-            armature_object,
-            remove_ik_rig=True,
-            limbs=None if self.limbs == 'AUTO' else self.limbs,
-        )
+        try:
+            removed_fcurves, _ik_bone_names = bake_and_clean_current_action(
+                context, armature_object, remove_ik_rig=True,
+                limbs=None if self.limbs == 'AUTO' else self.limbs,
+                bake_exo=self.bake_exo,
+                preserve_subframes=self.preserve_subframes,
+            )
+        except RuntimeError as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
 
         if removed_fcurves and not armature_object.data.get("sub_independent_ik"):
             self.report({"INFO"}, f"Removed {removed_fcurves} IK keyframe channels.")

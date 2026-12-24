@@ -419,7 +419,7 @@ class SUB_PT_loop_lab(bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        return context.mode in {'POSE', 'OBJECT'}
+        return getattr(getattr(context, 'scene', None), 'sub_loop_lab', None) is not None
 
     def draw_header_preset(self, context):
         from ...core.ui_help import draw_panel_help

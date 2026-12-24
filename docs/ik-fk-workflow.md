@@ -14,7 +14,9 @@ Matching samples the scene frame range. A newly loaded action, newly created con
 
 Position IK Controls evaluates independent limbs together to reduce scene updates, including when Entire Animation is enabled. Solver iterations, pole fitting precision, and keyframe sampling are unchanged. Rigs with external or cross-limb dependencies, unsupported drivers, or animated constraint settings use sequential matching. Interactive pose-tool refreshes are deferred until matching finishes.
 
-Bake & Remove IK allows selecting legs, arms, or all present IK. It samples the evaluated motion before removing those controls and preserves unrelated limb channels.
+Bake & Remove IK allows selecting legs, arms, or all present IK. It samples the evaluated motion before removing those controls and preserves unrelated limb channels. By default, Apply IK Animation, Bulk Bake & Remove IK, Bake & Remove Rig, and Remove IK bake on whole frames (fast and matching `.nuanmb` export); enable **Preserve Subframes** when you need between-frame accuracy for slow motion, motion blur, or time-scaled NLA strips.
+
+Baking fits non-uniform, mirrored, and extreme squash/stretch parent scaling onto limbs and keyed attachment props (matching live `.nuanmb` export), keeps Euler rotations continuous and stepped (`CONSTANT`) holds intact, and supports live NLA stacks (including solo tracks, scaled/repeated strips, and active actions layered over strips) as well as full Animation Layers stacks. If baking is cancelled or blocked by locked, muted, driven, sampled, or unsupported-modifier channels, all modified clips, action slots, and rig state are rolled back cleanly.
 
 ## Existing scenes
 

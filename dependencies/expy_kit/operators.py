@@ -2050,6 +2050,15 @@ class ConstrainToArmature(bpy.types.Operator):
             left_finger_bones = list(chain(*src_skeleton.left_fingers.values()))
             right_finger_bones = list(chain(*src_skeleton.right_fingers.values()))
 
+            # Smash adds pole rotation to the solved forearm. Copying the
+            # animated forearm rotation onto that pole moves the wrist twice.
+            from ...source.rig.ik.ik_channels import POLE_ROTATION, POSE_PREFIX
+            rotation_poles = {
+                con.subtarget for pb in ob.pose.bones if pb.name.startswith(POSE_PREFIX)
+                for con in pb.constraints
+                if con.type == 'COPY_ROTATION' and con.name == POLE_ROTATION and con.target == ob
+            }
+
             for src_name in bone_names_map.keys():
                 if not src_name:
                     continue
@@ -2066,6 +2075,13 @@ class ConstrainToArmature(bpy.types.Operator):
                 subtarget_name = f'{src_name}_{cp_suffix}'
                 if subtarget_name not in trg_ob.data.bones:
                     continue
+
+                if src_name in rotation_poles:
+                    # Repair older binds even under Skip Existing Constraints.
+                    for con in list(src_pbone.constraints):
+                        if (con.type == 'COPY_ROTATION' and con.target == trg_ob
+                                and con.subtarget == subtarget_name):
+                            src_pbone.constraints.remove(con)
 
                 if self._bone_bound_already(src_pbone):
                     if self.constraint_policy == 'skip':
@@ -2093,6 +2109,8 @@ class ConstrainToArmature(bpy.types.Operator):
                     constr_types = self._bind_constraints
 
                 for constr_type in constr_types:
+                    if src_name in rotation_poles and constr_type == 'COPY_ROTATION':
+                        continue
                     constr = src_pbone.constraints.new(type=constr_type)
                     constr.target = trg_ob
                     constr.subtarget = subtarget_name
@@ -2451,15 +2469,18 @@ def _fix_quaternion_continuity(action, bone_names):
             prev = values
 
 
-def clear_baked_pose_and_object_constraints(bake_armature, bone_names, action_armature=None):
+def clear_baked_pose_and_object_constraints(bake_armature, bone_names, action_armature=None, keep_ik_bones=False):
     """Remove constraints after the full pose AND object transform bake."""
     if bake_armature is None:
         return
+    from ...source.anim.retargeting.fast_bake import is_rig_ik_constraint
     for bone_name in bone_names:
         pose_bone = bake_armature.pose.bones.get(bone_name)
         if pose_bone is None:
             continue
         for constraint in reversed(pose_bone.constraints):
+            if keep_ik_bones and is_rig_ik_constraint(bake_armature, pose_bone, constraint):
+                continue
             pose_bone.constraints.remove(constraint)
 
     for constraint in reversed(list(bake_armature.constraints)):
@@ -2811,6 +2832,10 @@ class BakeConstrainedActions(bpy.types.Operator):
         return None
 
     def execute(self, context):
+        from ...source.anim.retargeting.fast_bake import run_bake_steps
+        return run_bake_steps(self.bake_steps(context))
+
+    def bake_steps(self, context, interactive=False):
         sel_obs = [ob for ob in context.selected_objects if ob and ob.type == 'ARMATURE']
         if not sel_obs and context.object and context.object.type == 'ARMATURE':
             sel_obs = [context.object]
@@ -2841,7 +2866,7 @@ class BakeConstrainedActions(bpy.types.Operator):
         print(f"Bake Constrained: found {total_actions} actions to bake")
 
         try:
-            from ...source.anim.retargeting.fast_bake import bake_visual_actions, load_baked_action
+            from ...source.anim.retargeting.fast_bake import bake_visual_steps, load_baked_action
 
             baked_total = 0
             for action_armature, bake_armature, actions_to_bake in actions_by_pair:
@@ -2869,7 +2894,7 @@ class BakeConstrainedActions(bpy.types.Operator):
                 if not actions_to_bake:
                     continue
 
-                pairs = bake_visual_actions(
+                pairs = yield from bake_visual_steps(
                     context,
                     action_armature,
                     bake_armature,
@@ -2878,12 +2903,16 @@ class BakeConstrainedActions(bpy.types.Operator):
                     clear_users_old=self.clear_users_old,
                     bone_names=constr_bone_names,
                     interp_name="LINEAR",
-                    parallel=True,
+                    parallel=True, interactive=interactive,
+                    keep_ik_bones=self.keep_ik_bones,
                     log_label="Bake Constrained",
                     use_retarget_clean=True,
                     skip_unkeyed=self.skip_unkeyed_bones,
                 )
                 baked_total += len(pairs)
+                if len(pairs) < len(actions_to_bake):
+                    self.report({'WARNING'}, f"Bake cancelled. Kept {baked_total} baked actions")
+                    return {'CANCELLED'}
                 first_baked = pairs[0][1] if pairs else None
 
                 if self.copy_visibility_fcurves:
@@ -2896,6 +2925,7 @@ class BakeConstrainedActions(bpy.types.Operator):
                     bake_armature,
                     constr_bone_names,
                     action_armature=action_armature,
+                    keep_ik_bones=self.keep_ik_bones,
                 )
 
                 if first_baked is not None:
@@ -2904,10 +2934,12 @@ class BakeConstrainedActions(bpy.types.Operator):
                     except Exception:
                         assign_action(bake_armature.animation_data, first_baked)
 
+
             if baked_total:
                 self.report({'INFO'}, f"Bake Constrained completed - {baked_total} actions baked")
             else:
                 self.report({'WARNING'}, "No actions were baked")
+                return {'CANCELLED'}
         except Exception as error:
             self.report({'ERROR'}, f"Bake failed: {error}")
             return {'CANCELLED'}

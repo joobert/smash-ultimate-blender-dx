@@ -101,6 +101,10 @@ assert [s for s in mapping_layout.sections if s.startswith('sub_retarget_mapping
 assert {'hips', 'arm', 'leg', 'a', 'root'} <= set(mapping_layout.searches)
 model_layout = Layout()
 model_ui = importlib.import_module(MODULE + '.source.ui.misc_panel')
+# The Exo Skel Maker lives on the Armature tab of Model Tools.
+_active = bpy.context.active_object
+bpy.context.scene.sub_scene_properties.model_tools_mode = 'ARMATURE'
+bpy.context.scene.sub_scene_properties.model_tools_tab_object = _active.name if _active else ''
 model_ui.SUB_PT_model_tools.draw(SimpleNamespace(layout=model_layout), bpy.context)
 assert 'sub_model_exo_skel' in model_layout.sections
 assert any(button.name == 'sub.add_single_exo_constraint' for button in model_layout.buttons)
@@ -108,16 +112,10 @@ assert any(button.name == 'sub.add_single_exo_constraint' for button in model_la
 order.apply_order(list(reversed(order.default_order())))
 for identifier in help_ui.RETIRED_PANEL_IDS:
     assert bpy.types.Panel.bl_rna_get_subclass_py(identifier) is None, identifier
-# Saved presets that showed only a retired panel keep its parent accessible.
-saved_presets = presets.serialize_presets(bpy.context.scene)
-presets.apply_presets_payload(bpy.context.scene, {'presets': [{'name': 'Legacy', 'panels': [
-    {'panel_id': 'SUB_PT_ultimate_exo_skel', 'enabled': True},
-    {'panel_id': 'SUB_PT_model_tools', 'enabled': False},
-    {'panel_id': 'ULTIMATE_PT_retarget_fingers', 'enabled': True},
-]}]})
-assert presets.panel_allowed(bpy.context, 'SUB_PT_model_tools')
-assert presets.panel_allowed(bpy.context, 'SUB_PT_retargeting_main')
-presets.apply_presets_payload(bpy.context.scene, saved_presets)
+# Every retired panel points at a registered parent that now hosts its controls.
+for identifier in help_ui.RETIRED_PANEL_IDS:
+    parent = help_ui.merged_panel_id(identifier)
+    assert bpy.types.Panel.bl_rna_get_subclass_py(parent) is not None, (identifier, parent)
 settings = bpy.context.scene.sub_motion_list
 for removed in ('converter', 'key', 'template', 'cancel_mode', 'cancel',
                 'override_blend', 'blend', 'override_flags', 'flag_turn'):

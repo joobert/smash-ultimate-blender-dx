@@ -11,3 +11,4 @@ mod inverse4;
 pub mod math;
 pub mod pose;
 pub mod solver;
+mod solid_overlay;

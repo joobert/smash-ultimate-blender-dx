@@ -1,40 +1,45 @@
 """Shared registry of top-level Ultimate panels, plus the sidebar ordering engine.
 
-Panel visibility (the presets checklist) and panel order are two halves of one
-feature, so they share this registry: one list of controllable panels, one set
-of labels, one default order. ``source/ui/panel_presets.py`` owns the UI and
-the per-preset state; this module owns discovery and the ``bl_order`` writes.
+Panel visibility (the Studio Hub tabs) and panel order share this registry:
+one list of controllable panels, one set of labels, one default order.
+``source/ui/studio_hub.py`` owns the tab UI and filtering; this module owns
+discovery and the ``bl_order`` writes.
 """
 
 import bpy
 
 
-# Always visible and always pinned to the bottom, so it is never orderable and
-# never hideable.
-PRESETS_PANEL_ID = "SUB_PT_panel_presets"
+# Always visible and pinned to the top, so it is never orderable and never
+# hideable.
+HUB_PANEL_ID = "SUB_PT_studio_hub"
 
 
-# The add-on's default top-level order, with the label shown in the Panel
-# Presets list. Panels registered outside this table are appended in bl_order
-# then alphabetical order, so new features show up without a code change here.
+# The add-on's default top-level order, with display labels for Ultimate panels.
+# Panels registered outside this table are appended in bl_order then
+# alphabetical order, so new features show up without a code change here.
 PANEL_META = (
-    ("SUB_PT_import_model", "Model Importer"),
-    ("SUB_PT_export_model", "Model Exporter"),
-    ("SUB_PT_import_anim", "Animation Importer"),
-    ("SUB_PT_raw_animations", "Raw Animations"),
-    ("SUB_PT_export_anim", "Animation Exporter"),
-    ("SUB_PT_smash_export_doctor", "Export Doctor"),
-    ("SUB_PT_animation_tools", "Animation Tools"),
-    ("SUB_PT_loop_lab", "Loop & Transition Lab"),
+    # Model tab
+    ("SUB_PT_import_model", "Model I/O"),
+    ("SUB_PT_reimport_materials", "Materials & Renamer"),
     ("SUB_PT_model_tools", "Model Tools"),
     ("SUB_PT_collection_presets", "Armature Collection Presets"),
-    ("SUB_PT_face_picker", "Easy Facial Animation"),
-    ("SUB_PT_misc_utilities", "Misc."),
-    ("SUB_PT_stage_tools", "Stage Tools"),
-    ("SUB_PT_reimport_materials", "Material Re-Importer"),
-    ("SUB_PT_attribute_renamer", "Attribute Renamer"),
-    ("SUB_PT_swing_io", "Swing"),
+    # Anim tab
+    ("SUB_PT_import_anim", "Animation I/O"),
+    ("SUB_PT_animation_tools", "Poses, Mirror & Utilities"),
+    ("SUB_PT_loop_lab", "Loop & Transition Lab"),
     ("SUB_PT_retargeting_main", "Retargeting"),
+    # Rig tab
+    ("SUB_PT_rig_tools", "Animation Rig & IK"),
+    ("SUB_PT_face_picker", "Easy Facial Animation"),
+    ("SUB_PT_eye_look", "Eye Look"),
+    ("SUB_PT_swing_io", "Swing"),
+    # Prep tab
+    ("SUB_PT_smash_export_doctor", "Export Doctor"),
+    ("SUB_PT_bulk_animation", "Bulk Animation Files"),
+    ("SUB_PT_misc_utilities", "Smash Viewport & Utilities"),
+    # Stage tab
+    ("SUB_PT_stage_tools", "Stage Tools"),
+    # Always-visible notifications
     ("SUB_PT_update_plugin", "Update Available!"),
 )
 
@@ -96,12 +101,12 @@ def _sort_key(panel_id, cls, label):
 def discover_panels():
     """Controllable top-level Ultimate panels as ``(panel_id, cls, label)``.
 
-    Returned in the add-on's default order. Panel Presets is excluded: it is
-    pinned to the bottom and must stay reachable to undo a bad preset.
+    Returned in the add-on's default order. Studio Hub is excluded: it is
+    pinned to the top and always stays visible to switch tabs.
     """
     found = {}
     for panel_id, cls in _iter_ultimate_panel_classes():
-        if panel_id == PRESETS_PANEL_ID:
+        if panel_id == HUB_PANEL_ID:
             continue
         if getattr(cls, "bl_parent_id", None):
             continue
@@ -233,10 +238,10 @@ def apply_order(ordered_ids, *, defer=False):
     changed = []
     for index, panel_id in enumerate(final):
         cls = panels[panel_id]
-        # Blender sorts bl_order across the entire region, not just this tab.
-        # Start at the normal default (0), so tab managers can position Ultimate
-        # alongside other tabs. Gaps still allow ordering within Ultimate.
-        order = index * 10
+        # Blender sorts bl_order across the entire region, not just this tab,
+        # and Panel.bl_order has RNA hard_min == 0. Reserve 0 for Studio Hub
+        # so it stays pinned above every controllable panel in valid RNA range.
+        order = (index + 1) * 10
         if _applied_orders.get(cls) != order or cls.bl_order != order:
             cls.bl_order = order
             changed.append(panel_id)

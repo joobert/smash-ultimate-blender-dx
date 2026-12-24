@@ -149,11 +149,13 @@ for obj in (cam, arma):
     for other in bpy.context.view_layer.objects:
         other.select_set(other == obj)
     bpy.context.view_layer.objects.active = obj
-    for panel in ('SUB_PT_import_anim', 'SUB_PT_export_anim'):
-        log = F.draw_panel(panel)
+    for panel in ('IMPORT', 'EXPORT'):
+        ssp.anim_io_mode = panel
+        log = F.draw_panel('SUB_PT_import_anim')
         assert not any(c[0] == 'popover' for c in log), (obj.name, panel, log)
         assert not any(c[0] == 'template_list' and 'LAYERS_UL_list' in c[1] for c in log), (obj.name, panel)
         assert not any(c[0] == 'label' and c[2].get('text') == 'Animation Layers' for c in log), (obj.name, panel)
+    ssp.anim_io_mode = 'IMPORT'
     import_log = F.draw_panel('SUB_PT_import_anim')
     assert any(c[0] == 'prop' and 'anim_import_layer_target' in c[1] for c in import_log)
 

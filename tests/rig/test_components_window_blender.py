@@ -32,12 +32,13 @@ area.spaces.active.region_3d.view_distance = 12
 area.spaces.active.show_gizmo = True
 area.spaces.active.show_region_ui = True
 # Display the real sidebar panel in the compact default region.
-panel_type = bpy.types.Panel.bl_rna_get_subclass_py('SUB_PT_animation_tools')
+bpy.context.scene.sub_scene_properties.ui_hub_tab = 'RIG'
+panel_type = bpy.types.Panel.bl_rna_get_subclass_py('SUB_PT_rig_tools')
 bpy.utils.unregister_class(panel_type)
 panel_type.bl_options = set()
 panel_type.bl_category = 'Item'
 bpy.utils.register_class(panel_type)
-for panel_id in ('SUB_PT_import_model','SUB_PT_export_model','SUB_PT_import_anim','SUB_PT_export_anim'):
+for panel_id in ('SUB_PT_import_model','SUB_PT_import_anim'):
     panel = bpy.types.Panel.bl_rna_get_subclass_py(panel_id)
     if panel:
         panel.bl_options = {'DEFAULT_CLOSED'}
@@ -77,7 +78,7 @@ def finish():
                 compat.set_pose_bone_select(pb, pb.name == target)
             obj.data.bones.active = obj.data.bones[target]
             assert bpy.ops.sub.control_shape(action='EDIT') == {'FINISHED'}
-            panel = importlib.import_module(MODULE + '.source.ui.misc_panel').SUB_PT_animation_tools
+            panel = importlib.import_module(MODULE + '.source.ui.misc_panel').SUB_PT_rig_tools
             assert panel.poll(bpy.context), 'Sidebar disappeared during widget editing'
             assert bpy.ops.sub.control_shape(action='FINISH') == {'FINISHED'}
             assert bpy.context.view_layer.objects.active == obj and obj.mode == 'POSE'

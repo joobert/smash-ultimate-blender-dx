@@ -107,7 +107,7 @@ toggle_props = bpy.context.window_manager.operator_properties_last('sub.toolbar_
 toggle_props.index = next(i for i, b in enumerate(buttons) if b.is_group)
 group_menu = Layout()
 toolbar.draw_button_context(SimpleNamespace(layout=group_menu),
-                            SimpleNamespace(button_operator=toggle_props, button_prop=None))
+                            SimpleNamespace(scene=bpy.context.scene, button_operator=toggle_props, button_prop=None))
 assert group_menu.calls.count('prop') == 2, group_menu.calls
 assert any(text == 'Ungroup (keep its buttons)' for _id, text, _icon in group_menu.buttons)
 

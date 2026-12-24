@@ -28,9 +28,7 @@ class SUB_PT_stage_tools(Panel):
 
     @classmethod
     def poll(cls, context):
-        if context.mode not in {"OBJECT", "POSE", "PAINT_VERTEX", "EDIT_MESH"}:
-            return False
-        return getattr(context.scene, "sub_scene_properties", None) is not None
+        return getattr(getattr(context, "scene", None), "sub_scene_properties", None) is not None
 
     def draw(self, context):
         self.layout.use_property_decorate = False

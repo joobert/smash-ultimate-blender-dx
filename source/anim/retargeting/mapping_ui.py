@@ -1,4 +1,6 @@
-"""Bone mapping editor drawn inside the Retargeting panel (step 1)."""
+"""Bone mapping editor drawn inside the Retargeting panel (step 3)."""
+import re
+
 import bpy
 
 from ....dependencies.expy_kit import ui
@@ -26,12 +28,18 @@ def is_mappable_armature(ob) -> bool:
     return ob is not None and ob.type == 'ARMATURE' and hasattr(ob.data, 'expykit_retarget')
 
 
+def _core_slots(spine):
+    if spine.spine:
+        return (*CORE_SLOTS[:-1], ('spine', 'Lower Spine'), CORE_SLOTS[-1])
+    return CORE_SLOTS
+
+
 def section_slots(arm_data, section: str) -> list[tuple[object, str]]:
     """(property group, attribute) pairs shown for one section of an armature's mapping."""
     skeleton = arm_data.expykit_retarget
     twist = arm_data.expykit_twist_on
     if section == 'core':
-        return [(skeleton.spine, slot) for slot, _ in CORE_SLOTS]
+        return [(skeleton.spine, slot) for slot, _ in _core_slots(skeleton.spine)]
     if section in {'arms', 'legs'}:
         limb = 'arm' if section == 'arms' else 'leg'
         slots = (ARM_TWIST_SLOTS if twist else ARM_SLOTS) if limb == 'arm' else (LEG_TWIST_SLOTS if twist else LEG_SLOTS)
@@ -94,11 +102,74 @@ def _section_icon(section: str, done: int, total: int) -> str:
     return 'ERROR'
 
 
+def _finger_child(bone):
+    children = [child for child in bone.children
+                if not re.search(r'(?:^|[_. -])(?:ret|end|helper|twist|nub)(?:[_. -]|\d|$)', child.name, re.I)]
+    if len(children) > 1:
+        deform = [child for child in children if child.use_deform]
+        children = deform or children
+    if len(children) > 1:
+        children = [child for child in children if child.use_connect]
+    return children[0] if len(children) == 1 else None
+
+
+class SUB_OT_retarget_populate_finger(bpy.types.Operator):
+    bl_idname = 'sub.retarget_populate_finger'
+    bl_label = 'Auto Populate Finger'
+    bl_description = ('Fill empty slots from a mapped finger bone using its parents and children. '
+                      'If all slots are empty, select the first bone in Pose Mode')
+    bl_options = {'REGISTER', 'UNDO'}
+
+    side: bpy.props.EnumProperty(items=[(side, side.title(), '') for side, _ in SIDES])
+    finger: bpy.props.EnumProperty(items=[(finger, finger.title(), '') for finger in FINGERS])
+
+    @classmethod
+    def poll(cls, context):
+        return is_mappable_armature(context.object)
+
+    def execute(self, context):
+        data = context.object.data
+        skeleton = data.expykit_retarget
+        group = getattr(getattr(skeleton, self.side + '_fingers'), self.finger)
+        hand = getattr(skeleton, self.side + '_arm').hand
+        names = [getattr(group, slot) for slot in FINGER_SLOTS]
+        # Start at the last known bone so an explicit choice resolves a branch.
+        anchor = max((i for i, name in enumerate(names) if name), default=0)
+        active = context.active_pose_bone
+        bone = data.bones.get(names[anchor]) if names[anchor] else (active.bone if active and active.id_data == context.object else None)
+        if bone is None:
+            self.report({'WARNING'}, 'Map a finger bone or select its first bone in Pose Mode')
+            return {'CANCELLED'}
+
+        chain = [None] * len(names)
+        for i in range(anchor, -1, -1):
+            if not bone or bone.name == hand or (names[i] and names[i] != bone.name):
+                self.report({'WARNING'}, 'Check that the mapped slots belong to one finger chain')
+                return {'CANCELLED'}
+            chain[i] = bone
+            bone = bone.parent
+        for i in range(anchor + 1, len(chain)):
+            chain[i] = _finger_child(chain[i - 1])
+            if not chain[i]:
+                self.report({'WARNING'}, f'No unique next bone after {chain[i - 1].name}. Pick slot {i + 1} manually')
+                break
+        filled = 0
+        for slot, name, bone in zip(FINGER_SLOTS, names, chain):
+            if bone and not name:
+                setattr(group, slot, bone.name)
+                filled += 1
+        return {'FINISHED'} if filled else {'CANCELLED'}
+
+
 def _pick_button(layout, attr_name: str, slot_name: str, sub_attr_name: str = ''):
     op = layout.operator(ui.SetToActiveBone.bl_idname, text='', icon='EYEDROPPER')
     op.attr_name = attr_name
     op.sub_attr_name = sub_attr_name
     op.slot_name = slot_name
+    if sub_attr_name and slot_name == FINGER_SLOTS[0]:
+        populate = layout.operator(SUB_OT_retarget_populate_finger.bl_idname, text='', icon='SHADERFX')
+        populate.side = attr_name.split('_')[0]
+        populate.finger = sub_attr_name
 
 
 def _slot_field(layout, ob, group, slot: str, attr_name: str, sub_attr_name: str = '', required: bool = True):
@@ -161,15 +232,11 @@ def _mirror_row(layout, right_attr: str, left_attr: str, ob=None):
 
 def draw_core(layout, ob):
     spine = ob.data.expykit_retarget.spine
-    for slot, label in CORE_SLOTS:
+    for slot, label in _core_slots(spine):
         row = layout.row(align=True)
         row.alert = not getattr(spine, slot)
         row.prop_search(spine, slot, ob.data, 'bones', text=label)
         _pick_button(row, 'spine', slot)
-        if slot == 'spine1':
-            opt_row = layout.row(align=True)
-            opt_row.prop_search(spine, 'spine', ob.data, 'bones', text='Lower Spine')
-            _pick_button(opt_row, 'spine', 'spine')
 
 
 def draw_limb(layout, ob, limb: str, wide: bool = True):
@@ -192,6 +259,7 @@ def draw_limb(layout, ob, limb: str, wide: bool = True):
 
 
 def draw_fingers(layout, ob, wide: bool = True):
+    layout.label(text='Auto Populate Finger', icon='SHADERFX')
     skeleton = ob.data.expykit_retarget
     attr_names = ('right_fingers', 'left_fingers')
     sides = tuple(getattr(skeleton, name) for name in attr_names)

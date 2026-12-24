@@ -655,9 +655,10 @@ def _draw_data_layers(layout, obj):
 
 def draw_layers_section(layout, context, obj, *, import_target=False, batch=False,
                         show_tools=False, expanded_prop='anim_layers_panel_expanded',
-                        show_summary=False):
+                        show_summary=False, flat=False):
     """Smash-panel inline collapsible Animation Layers section, plus data-layer
-    status/sync and Import Into / batch controls where they apply."""
+    status/sync and Import Into / batch controls where they apply. ``flat``
+    draws the open contents only, under a header the caller supplies."""
     box = compat.draw_layers_entry(
         layout,
         obj,
@@ -665,13 +666,14 @@ def draw_layers_section(layout, context, obj, *, import_target=False, batch=Fals
         expanded_prop=expanded_prop,
         show_tools=show_tools,
         show_summary=show_summary,
+        flat=flat,
     )
     if box is None or obj is None or data_block(obj) is None:
         return
     if not compat.anim_layers_enabled(obj):
         return
     ssp = getattr(context.scene, 'sub_scene_properties', None)
-    expanded = bool(getattr(ssp, expanded_prop, True)) if ssp is not None else True
+    expanded = flat or (bool(getattr(ssp, expanded_prop, True)) if ssp is not None else True)
     if expanded:
         _draw_data_layers(box, obj)
     elif out_of_sync_reasons(obj):

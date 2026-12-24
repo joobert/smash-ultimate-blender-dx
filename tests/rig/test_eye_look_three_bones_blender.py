@@ -85,10 +85,17 @@ ssp.eye_look_invert_y = False
 ssp.eye_look_pupil_from_scale = True
 ssp.eye_look_scale_about_pupil = False
 
+ssp.eye_look_step = 'SETUP'
+assert eye.eye_look_status(None) == {'ready': False, 'bones': False, 'aimed': False, 'baked': False}
 arma, mats = _build_head_with_eyes()
+# The Eye Look panel's step rail follows the workflow.
+status = eye.eye_look_status(arma)
+assert status['ready'] and not status['bones'], status
+assert ssp.eye_look_step == 'BONES'
 
 # 1. Creation creates all 3 bones with proper hierarchy, lateral placement, and non-deform flags.
 assert bpy.ops.sub.add_eye_look_control('EXEC_DEFAULT', distance=2.0) == {'FINISHED'}
+assert eye.eye_look_status(arma)['bones'] and ssp.eye_look_step == 'AIM'
 for bname in eye.EYE_CTRL_BONES:
     assert bname in arma.data.bones, f'Missing {bname}'
     assert not arma.data.bones[bname].use_deform
@@ -236,7 +243,10 @@ with tempfile.TemporaryDirectory() as folder:
             assert abs(val[3] - exp_v) < 1e-4, (side_name, idx, val, exp_v)
 
 # 6. Bake Eye Look writes independent per-eye keys to SAP action and removes all 3 control bones.
+assert eye.eye_look_status(arma)['aimed']
 assert bpy.ops.sub.bake_eye_look('EXEC_DEFAULT') == {'FINISHED'}
+status = eye.eye_look_status(arma)
+assert status['baked'] and not status['bones'], status
 assert not eye.has_eye_look_controls(arma)
 for bname in eye.EYE_CTRL_BONES:
     assert bname not in arma.data.bones

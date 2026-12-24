@@ -477,7 +477,7 @@ class SUB_PT_sub_smush_anim_data_vis_tracks(Panel):
         op.scope = 'CURRENT'
         op = row.operator(SUB_OP_purge_unused_vis_tracks.bl_idname, text="Purge All Anims", icon='TRASH')
         op.scope = 'ALL'
-        layout.operator('sub.port_visibility_animation', icon='FILE_REFRESH')
+        layout.operator('sub.bulk_anim_open', icon='FILE_REFRESH')
 
 
 class SUB_PT_sub_smush_anim_data_mat_tracks(Panel):

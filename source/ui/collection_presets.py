@@ -1447,6 +1447,10 @@ class SUB_PT_collection_presets(Panel):
     bl_category = 'Ultimate'
     bl_options = {'DEFAULT_CLOSED'}
 
+    @classmethod
+    def poll(cls, context):
+        return True
+
     def draw(self, context):
         self.layout.use_property_decorate = False
         layout = self.layout

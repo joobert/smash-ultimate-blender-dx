@@ -128,6 +128,24 @@ for ob in bpy.context.selected_objects:
 receiver.select_set(True)
 bpy.context.view_layer.objects.active = receiver
 
+# Picking the first bone on the second rig must not close the mapping editor.
+driver.data.expykit_retarget.spine.head = 'Head'
+assert not bpy.ops.sub.retarget_verify_mapping.poll()
+bpy.ops.object.mode_set(mode='POSE')
+receiver.data.bones.active = receiver.data.bones['Head']
+assert bpy.ops.object.expy_kit_set_to_active_bone(attr_name='spine', slot_name='head') == {'FINISHED'}
+assert receiver.data.expykit_retarget.spine.head == 'Head'
+states = retarget.retarget_step_states(bpy.context, driver, receiver)
+assert states['map'][0] == 'current' and states['bind'][0] == 'todo'
+assert retarget.next_step(bpy.context, driver, receiver, 'ok')[2][1] == 'Continue to Step 4'
+assert bpy.ops.sub.retarget_verify_mapping() == {'FINISHED'}
+assert retarget.retarget_step_states(bpy.context, driver, receiver)['bind'][0] == 'current'
+assert not retarget.is_bound(scene, driver, receiver)
+receiver.data.expykit_retarget.spine.head = 'Hip'
+assert retarget.retarget_step_states(bpy.context, driver, receiver)['map'][0] == 'current'
+bpy.ops.object.mode_set(mode='OBJECT')
+driver.data.expykit_retarget.spine.head = receiver.data.expykit_retarget.spine.head = ''
+
 # Map by Proximity is a guess: the Map step isn't complete until the matches are confirmed.
 ref = make_armature('mario_ref', ['Hip', 'Head', 'ArmR', 'ArmL'])
 ref.data.expykit_retarget.spine.hips = 'Hip'
@@ -184,6 +202,10 @@ assert {'attr_name': 'left_arm', 'sub_attr_name': '', 'slot_name': 'hand'} in pi
 finger_ops = operators_drawn(draw(mapping_ui.draw_fingers, receiver))
 finger_picks = [props for op, _, props in finger_ops if op == 'object.expy_kit_set_to_active_bone']
 assert len(finger_picks) == 30
+populate = [props for op, _, props in finger_ops if op == 'sub.retarget_populate_finger']
+assert len(populate) == 10
+assert {(p['side'], p['finger']) for p in populate} == {
+    (side, finger) for side in ('left', 'right') for finger in mapping_ui.FINGERS}
 assert {'attr_name': 'right_fingers', 'sub_attr_name': 'pinky', 'slot_name': 'c'} in finger_picks
 
 # Switching the edited armature remembers Apply To, and binding then uses it.

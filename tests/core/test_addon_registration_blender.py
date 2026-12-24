@@ -54,22 +54,25 @@ enabled = addon_utils.enable(MODULE, default_set=False, handle_error=on_error)
 assert enabled is addon and not errors, '\n'.join(errors)
 
 floor = importlib.import_module(MODULE + '.source.rig.ik.ik_floor_contact')
-presets = importlib.import_module(MODULE + '.source.ui.panel_presets')
 order = importlib.import_module(MODULE + '.source.core.panel_order')
 assert bpy.app.timers.is_registered(floor._restore_contacts)
 floor._restore_contacts()
-presets.ensure_default_presets(bpy.context.scene, force_builtins=True)
-presets._seed_presets_timer()
 
 registered = {name for name, _, _ in order.discover_panels()}
-required = {'SUB_PT_import_model', 'SUB_PT_export_model', 'SUB_PT_import_anim',
-            'SUB_PT_export_anim', 'SUB_PT_animation_tools', 'SUB_PT_model_tools',
-            'SUB_PT_collection_presets', 'SUB_PT_retargeting_main'}
+required = {'SUB_PT_import_model', 'SUB_PT_reimport_materials', 'SUB_PT_import_anim',
+            'SUB_PT_animation_tools', 'SUB_PT_rig_tools', 'SUB_PT_eye_look',
+            'SUB_PT_model_tools', 'SUB_PT_collection_presets', 'SUB_PT_retargeting_main'}
 assert required <= registered, ('Missing Ultimate panels', required - registered)
+hub = importlib.import_module(MODULE + '.source.ui.studio_hub')
 for name in required:
-    assert presets.panel_allowed(bpy.context, name), ('Hidden Ultimate panel', name)
+    assert name in hub.PANEL_TAB_MAP, ('Ultimate panel missing a Studio Hub tab', name)
+assert bpy.types.Panel.bl_rna_get_subclass_py('SUB_PT_studio_hub') is not None
+assert bpy.types.Panel.bl_rna_get_subclass_py('SUB_PT_import_model').poll(bpy.context)
+bpy.context.scene.sub_scene_properties.ui_hub_tab = 'ANIM'
 assert bpy.types.Panel.bl_rna_get_subclass_py('SUB_PT_animation_tools').poll(bpy.context)
-assert bpy.types.Panel.bl_rna_get_subclass_py('SUB_PT_panel_presets') is not None
+assert not bpy.types.Panel.bl_rna_get_subclass_py('SUB_PT_import_model').poll(bpy.context)
+bpy.context.scene.sub_scene_properties.ui_hub_tab = 'MODEL'
+assert bpy.types.Panel.bl_rna_get_subclass_py('SUB_PT_panel_presets') is None
 
 # The '?' help header is on by default and drops out when the preference is off.
 # This test profile has no installed add-on entry, so stand in for its preferences.

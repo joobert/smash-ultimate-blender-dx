@@ -653,6 +653,11 @@ def is_converted_to_principled(material: Material) -> bool:
 
 
 def find_target_armature(context):
+    scene = getattr(context, "scene", None)
+    ssp = getattr(scene, "sub_scene_properties", None) if scene is not None else None
+    picked = getattr(ssp, "material_reimport_arma", None) if ssp is not None else None
+    if picked is not None and getattr(picked, "type", None) == "ARMATURE":
+        return picked
     obj = getattr(context, "object", None)
     if obj is not None and obj.type == "ARMATURE":
         return obj

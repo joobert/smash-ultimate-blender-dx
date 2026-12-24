@@ -4,7 +4,7 @@ bl_info = {
     'category': 'Object',
     'location': 'View 3D > Tool Shelf > Ultimate',
     'description': 'Super Smash Bros. Ultimate model, animation, lighting, swing physics, retargeting, and Smash Viewport suite for Blender.',
-    'version': (0, 9, 2),
+    'version': (0, 9, 3),
     'blender': (5, 0, 0),
     'warning': 'TO REMOVE: First "Disable" the plugin, then restart blender, then you can hit "Remove" to uninstall',
     'doc_url': 'https://github.com/joobert/smash-ultimate-blender-dx#readme',
@@ -150,6 +150,9 @@ def _register_impl():
     from .source import doctor
     _register_step(doctor.register, doctor.unregister)
 
+    from .source.anim import bulk
+    _register_step(bulk.register, bulk.unregister)
+
     from .source.anim import motion_list_ui
     _register_step(motion_list_ui.register, motion_list_ui.unregister)
 
@@ -159,14 +162,17 @@ def _register_impl():
     from .source.core import drag_drop
     _register_step(drag_drop.register, drag_drop.unregister)
 
+    from .source.core import progress
+    _register_step(progress.register, progress.unregister)
+
     # Blender 5.0 dropped its Collada importer; this puts .dae back on File > Import.
     from .source.model import collada_import
     _register_step(collada_import.register, collada_import.unregister)
 
-    # Last, once every panel exists: Panel Presets owns both sidebar visibility
-    # and sidebar order, and its registration applies the saved layout.
-    from .source.ui import panel_presets
-    _register_step(panel_presets.register, panel_presets.unregister)
+    # Last, once every panel exists: Studio Hub pins the 5-tab switcher at the
+    # top of the Ultimate sidebar, filters panels by active tab, and applies order.
+    from .source.ui import studio_hub
+    _register_step(studio_hub.register, studio_hub.unregister)
 
     print('Loaded Smash Ultimate Blender Deluxe!')
 
@@ -189,9 +195,9 @@ def _unregister_legacy():
     from .source.model.material import texture
     from .source import swing
 
-    # Unregister panel presets first (restores original panel polls)
-    from .source.ui import panel_presets
-    panel_presets.unregister()
+    # Unregister studio hub first (restores original panel polls)
+    from .source.ui import studio_hub
+    studio_hub.unregister()
 
     from .source.model import collada_import
     collada_import.unregister()

@@ -702,17 +702,25 @@ class SUB_OP_floor_contact(Operator):
             return {'CANCELLED'}
 
 
-def draw(layout, context, arm):
+def draw(layout, context, arm, *, flat=False):
+    """Live Floor Contact controls. ``flat`` skips the box and title row, for
+    callers that supply their own collapsible section header."""
     if arm is None or not hasattr(arm, 'sub_floor_contact'):
         return
     props = arm.sub_floor_contact
-    box = layout.box()
-    row = box.row(align=True)
-    row.label(text='Live Floor Contact', icon='CON_FLOOR')
+    if flat:
+        box = layout.column()
+    else:
+        box = layout.box()
+        row = box.row(align=True)
+        row.label(text='Live Floor Contact', icon='CON_FLOOR')
     if not props.limbs:
         box.operator('sub.floor_contact', text='Set Up Floor Contact').action = 'SETUP'
         return
-    row.prop(props, 'enabled', text='')
+    if flat:
+        box.prop(props, 'enabled', text='Enabled')
+    else:
+        row.prop(props, 'enabled', text='')
     box.prop(context.scene, 'sub_floor_height')
     if props.calibrating:
         box.label(text='Pose soles flat and edit contact markers.', icon='INFO')

@@ -11,6 +11,7 @@ import numpy as np
 
 from . import live_physics, operators, swing_native
 from .swing_motion import motion_source
+from ..core.progress import Progress
 from ..model.tools import create_meshes
 from .sub_swing_data import connection_rest_length
 from .swing_types import SWING_TYPES, bone_values, detect_type, region_allows
@@ -1592,18 +1593,16 @@ class SUB_OT_swing_auto_swing(Operator):
                 self.report({'WARNING'}, 'Select a group first')
                 return {'CANCELLED'}
             only_group = ssd.active_swing_group_index
-        window_manager = context.window_manager
         start, end = live_physics._playback_range(context.scene)
-        window_manager.progress_begin(0, (end - start + 1) * (self.passes + 1))
+        total = (end - start + 1) * (self.passes + 1)
         try:
-            report = auto_swing(context, arm_obj, self.margin, self.passes,
-                                progress=window_manager.progress_update, only_group=only_group)
+            with Progress(context, total=total, label='Auto Swing', cursor_badge=False) as progress:
+                report = auto_swing(context, arm_obj, self.margin, self.passes,
+                                    progress=progress.update, only_group=only_group)
         except (ValueError, RuntimeError, swing_native.SwingPhysicsError) as error:
             self.report({'ERROR'}, str(error))
             # CANCELLED skips the undo push, so keep it for failures that changed nothing.
             return {'CANCELLED'} if isinstance(error, NothingToSwing) and not detected else {'FINISHED'}
-        finally:
-            window_manager.progress_end()
         message = (f'Clipping frames: {report.clipping_before} -> {report.clipping_frames} of {report.tested_frames}, '
                    f'clipping vertices: {report.amount_before} -> {report.amount}. '
                    f'{report.physics} chain(s) set from vanilla, '

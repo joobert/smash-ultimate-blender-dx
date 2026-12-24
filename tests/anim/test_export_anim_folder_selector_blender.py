@@ -96,7 +96,7 @@ with tempfile.TemporaryDirectory(prefix='sub_anim_export_folders_') as tmp:
     panel_layout.use_property_split = True
     ssp.batch_export_actions_expanded = False
     with patch.object(importlib.import_module(MODULE + '.source.anim.layers.data_layers'), 'draw_layers_section'):
-        export_anim.SUB_PT_export_anim.draw(SimpleNamespace(layout=panel_layout), bpy.context)
+        export_anim.draw_export_anim_ui(panel_layout, bpy.context)
     assert (export_anim.SUB_MT_animation_export_folders.bl_idname, f'Folder: {folder_b}') in panel_layout.menus, panel_layout.menus
 
     # Single export invoke defaults to FighterB (not FighterA).

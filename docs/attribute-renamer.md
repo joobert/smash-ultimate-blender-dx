@@ -1,6 +1,6 @@
 # Attribute Renamer
 
-Open **3D Viewport → Sidebar (N) → Ultimate → Attribute Renamer** in Object
+Open **3D Viewport → Sidebar (N) → Ultimate → Model → Materials & Renamer → Renamer** in Object
 or Pose Mode. These three operations have different scopes. Save your file
 before bulk renaming; each operation supports Blender Undo.
 

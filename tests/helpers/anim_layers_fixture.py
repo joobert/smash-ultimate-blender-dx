@@ -194,6 +194,15 @@ class StubLayout:
             return StubLayout(self.log)
         return call
 
+    def panel(self, *args, **kwargs):
+        # layout.panel() returns (header, body); draw every section as open.
+        self.log.append(('panel', args, kwargs))
+        return StubLayout(self.log), StubLayout(self.log)
+
+    def panel_prop(self, *args, **kwargs):
+        self.log.append(('panel_prop', args, kwargs))
+        return StubLayout(self.log), StubLayout(self.log)
+
     def __setattr__(self, name, value):
         if name == 'log':
             object.__setattr__(self, name, value)

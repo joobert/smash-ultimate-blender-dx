@@ -10,6 +10,39 @@ The updater shows every section newer than the user's installed version, and
 the "What's New" popup shows them once after the update installs. Sections
 that aren't headed by a version number (like "Unreleased") are never shown.
 
+## 0.9.3 - 2026-12-23
+
+- Animation export runs about 4.5x faster, or 2.5x with a live IK rig.
+- IK baking is more accurate: limbs and attached props stay in place under uneven squash and stretch.
+- Studio Hub sorts the Ultimate tab into Model, Anim, Rig, Prep, and Stage tabs, replacing Panel Presets.
+- Bulk Animation Files (Prep tab) edits bone, visibility, and material tracks across a whole folder of animations.
+- A failed or cancelled IK bake restores your clips, action slots, and rig.
+- Bulk Blend from Shape (`Vertex -> Bulk Blend from Shape` in Mesh Edit Mode and Model Tools -> Mesh -> Shape Keys) blends selected vertices from any shape key across all shape keys at once, matching Blender's Blend/Add behavior with options for Include Basis, Include Source Shape, and Skip Locked plus single-step Undo.
+- IK baking keys whole frames by default, matching `.nuanmb` export. Turn on Preserve Subframes for slow motion, motion blur, or scaled NLA playback, and Also Export Raw Animation in the export dialog to keep subframe keys in a paired `.rawanim`.
+- IK baking keeps stepped (`CONSTANT`) holds, avoids 360° Euler flips, zero-scale pose corruption, and Bezier overshoot, and no longer fails on closely spaced subframe keys.
+- Live NLA baking respects solo tracks, active actions layered over strips, and scaled or repeated strips. Animation Layers bakes cover the full layer stack.
+- Bulk IK isolates poses per clip, preserves custom switch actions, and strips IK helper curves without touching other action slots.
+- Bulk Animation Files can remove, rename, copy, or change flags on tracks, with a preview, in-place backups and undo, and overwrite confirmation when saving to another folder. It starts on the motion folder of your loaded model.
+- Model and Animation importers and exporters are merged into Model I/O and Animation I/O panels. A saved Panel Presets Smash Toolbar button is hidden.
+- Port Visibility Animation in the armature's visibility tracks now opens Bulk Animation Files, so tracks are paired in the panel instead of a text file.
+- Export Doctor warns when an animation has keyframes that move LegC or ClavicleC, with a one-click fix that clears them and keeps the pose. After a batch export, using a fix re-checks every exported animation instead of only the active one.
+- LegC and ClavicleC are no longer hidden or made unselectable by the Animation Rig, IK tools, or reopening a file. Files where they were already locked are unlocked once when opened, while manual locks are preserved afterward.
+- Mirror Selected Bones (Model Tools) keeps the name of a bone without L or R and adds a `FLIP` suffix to its mirrored copy (`Badge` -> `BadgeFLIP`), and Mirror Vertex Groups swaps matching `FLIP` pairs.
+- Remove Keyframes from "C" Bones (Animation Utilities) returns LegC and ClavicleC to rest for the whole animation and re-keys their child bones so the pose stays the same.
+- Studio Hub panels stay visible across 3D View modes (Object, Pose, Edit, Sculpt, and Paint) on their active tab instead of disappearing when switching modes.
+- Compact Studio Hub tabs share the available width and keep help on the right.
+- Retargeting lets you review bone mappings before binding, and auto-populate or mirror finger chains.
+- Long operations show progress in the status bar, and cancelling a GIF capture clears it.
+- Animation Rig & IK splits into Anim Rig and IK Tools modes with flat collapsible sections for Custom IK Bones, Live Floor Contact, Pin in Place, and Bulk IK.
+- Bake Actions bakes object motion into root bones and can keep IK controls editable.
+- Poses, Mirror & Utilities puts Mirror and Rotate side by side and combines the Idle Pose Library and User Poses behind one switch.
+- Animation Scroll can start without a selection and follows the selected armature.
+- Model Tools moves to the Model tab and splits into Mesh and Armature tabs that follow the active object; each group says once what it needs, and Roll Value Copier and Magic Exo Skel Maker fold away on the Armature tab.
+- Model Tools adds Apply Pose as Rest Pose for the whole armature, preserving mesh modifiers, custom normals and shape keys.
+- Blender can redraw during batch imports, exports, and edits. Press Esc between items to stop and keep finished work.
+- Materials & Renamer combines Re-Import, Copy (sharing one target armature), and Renamer modes, with Convert to Principled BSDF always at the bottom.
+- Solid shading adds a Smash option for material colors and skin shading, and Texture supports animated eyes.
+
 ## 0.9.2 - 2026-12-11
 
 - Animation Objects (Misc. panel) auto-loads held items and grab/throw victims from your Game Dump folder, attaches them to `HaveR`, `Throw`, or `Trans` with in-game item scales, and hides or switches them automatically as you change animations (including with Animation Layers / NLA).

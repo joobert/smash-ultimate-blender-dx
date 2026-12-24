@@ -16,6 +16,7 @@ import json
 import uuid
 import re
 import bpy
+import numpy as np
 from mathutils import Matrix, Vector
 
 from ...anim.tools import pose_math
@@ -1954,17 +1955,6 @@ def upgrade_pull_controls(context, obj):
             bpy.ops.object.mode_set(mode=mode)
 
 
-def _key(pb, frame, previous):
-    from .fk_to_ik import _key_pose_bone
-    if pb.rotation_mode == 'QUATERNION':
-        q = pb.rotation_quaternion.copy()
-        if pb.name in previous and q.dot(previous[pb.name]) < 0:
-            q.negate()
-            pb.rotation_quaternion = q
-        previous[pb.name] = q
-    _key_pose_bone(pb, frame)
-
-
 def clean_animation(obj, limbs='BOTH', tolerance=1e-4):
     """Reduce baked transform curves, validating against the original at quarter frames.
 
@@ -2122,15 +2112,120 @@ def match(context, obj, limbs='BOTH', entire=True, key=True, clean=False, _batch
 
 
 def _arithmetic_bake_ok(obj, names):
-    """True when replaying the samples arithmetically equals the evaluated bake.
+    """Constraint activity is checked separately over the full sample range."""
+    return all(pose_math.supports(obj.pose.bones[name]) for name in names)
 
-    Setting pb.matrix inverts the *evaluated* parent, so the two agree only
-    when each baked bone actually lands on its sampled world matrix. Bones
-    outside ``names`` are not checked: the bake does not key them, so their
-    sampled matrices stay valid as references. Call after the output blends
-    have been muted.
-    """
-    return pose_math.can_replay([obj.pose.bones[name] for name in names])
+
+MIN_KEY_GAP = 0.011
+
+
+def _coalesce_times(times):
+    """Avoid keys closer than Blender's 0.01-frame deduplication threshold."""
+    out = []
+    for t in sorted(times):
+        if not out or t - out[-1] > MIN_KEY_GAP:
+            out.append(t)
+    return out
+
+
+def _strip_scene_times(strip, k_time, start, end):
+    """Map an action-space keyframe time onto every repeat in scene time."""
+    act_start = strip.action_frame_start
+    act_end = strip.action_frame_end
+    length = act_end - act_start
+    scale = strip.scale
+    if length <= 0 or scale <= 0:
+        return
+    if not (act_start - 1e-6 <= k_time <= act_end + 1e-6):
+        return
+    offset = (act_end - k_time) if strip.use_reverse else (k_time - act_start)
+    repeats = max(1, math.ceil(strip.repeat))
+    for r in range(repeats):
+        scene_t = strip.frame_start + (r * length + offset) * scale
+        if scene_t > strip.frame_end + 1e-6:
+            break
+        if strip.frame_start - 1e-6 <= scene_t and start <= scene_t <= end:
+            yield scene_t
+
+
+def _stepped_limbs(obj, names, *, strips=(), fk_active=None, start=None, end=None):
+    """Find held segments and jump times for baked FK curves."""
+    from ...anim.fcurve_compat import get_fcurves_for_assigned_slot, slot_curves
+
+    limb_specs = []
+    wanted_paths = set()
+    for kind, chain, target, pole in chains(obj):
+        limb = set(limb_path(obj, chain)).intersection(names)
+        toes = set(connected_toe_bones(obj, chain)).intersection(names) if kind == 'LEGS' else set()
+        baked = limb | toes
+        if not baked:
+            continue
+        # Only include the FK bones' own curves when FK actually contributed;
+        # stale CONSTANT FK keys underneath 100% IK must not stair-step smooth IK.
+        active_fk = baked if fk_active is None else (baked & fk_active)
+        sources = active_fk | {target, pole} | set(pole_rotation_names(pole))
+        sources.update(prefix + n for n in limb for prefix in (
+            PREFIX, PULL_PREFIX, POSE_PREFIX, OFFSET_PREFIX, CORRECTION_PREFIX))
+        if kind == 'LEGS':
+            controls = foot_controls(chain, obj)
+            if controls:
+                sources.update(controls[:3])
+                articulation = toe_articulation(obj, chain)
+                if articulation:
+                    sources.update(articulation[:2])
+        source_paths = []
+        for name in sources:
+            pb = obj.pose.bones.get(name)
+            if pb:
+                bp = pb.path_from_id()
+                source_paths.append(bp)
+                wanted_paths.add(bp)
+        limb_specs.append((baked, source_paths))
+
+    if not wanted_paths:
+        return {}
+
+    modes = {}
+    jumps = {}
+
+    def record(fcurves, strip=None):
+        for fc in fcurves:
+            if fc.mute or (fc.group and fc.group.mute) or not fc.data_path.startswith('pose.bones['):
+                continue
+            bone_path = fc.data_path.partition('].')[0] + ']'
+            if bone_path not in wanted_paths:
+                continue
+            if fc.sampled_points or any(not m.mute for m in fc.modifiers):
+                modes.setdefault(bone_path, set()).add('CONTINUOUS')
+            points = fc.keyframe_points
+            for left, right in zip(points, points[1:]):
+                if left.co.y == right.co.y and left.interpolation in {'CONSTANT', 'LINEAR'}:
+                    continue
+                modes.setdefault(bone_path, set()).add(left.interpolation)
+                if left.interpolation == 'CONSTANT':
+                    if strip is None:
+                        jumps.setdefault(bone_path, set()).add(right.co.x)
+                    else:
+                        lo = strip.frame_start if start is None else start
+                        hi = strip.frame_end if end is None else end
+                        for t in _strip_scene_times(strip, right.co.x, lo, hi):
+                            jumps.setdefault(bone_path, set()).add(t)
+
+    record(get_fcurves_for_assigned_slot(obj))
+    for strip in strips:
+        record(slot_curves(strip.action, strip.action_slot), strip=strip)
+
+    held = {}
+    for baked, source_paths in limb_specs:
+        kinds = set()
+        endpoints = set()
+        for bp in source_paths:
+            kinds.update(modes.get(bp, ()))
+            endpoints.update(jumps.get(bp, ()))
+        if endpoints:
+            for name in baked:
+                held[name] = True if kinds == {'CONSTANT'} else endpoints
+    return held
 
 
 def _bake_reference_names(obj, names):
@@ -2139,7 +2234,181 @@ def _bake_reference_names(obj, names):
     return list(dict.fromkeys(names + extra))
 
 
-def bake(context, obj, names, start, end, clear_constraints=True):
+def _bake_attachments(obj, names, strips=()):
+    """Follow keyed skeleton branches only. Never create tracks for unkeyed props."""
+    from ...anim.fcurve_compat import get_fcurves_for_assigned_slot
+    from ..rig_export import export_bone_names
+    paths = {fc.data_path for fc in get_fcurves_for_assigned_slot(obj)
+             if fc.keyframe_points or fc.sampled_points}
+    from ...anim.fcurve_compat import slot_curves
+    for strip in strips:
+        paths.update(fc.data_path for fc in slot_curves(strip.action, strip.action_slot))
+    skeleton = set(export_bone_names(obj))
+    pending = [obj.pose.bones[n] for n in names if n != 'Trans']
+    attachments = {}
+    while pending:
+        parent = pending.pop()
+        for pb in parent.children:
+            if pb.name in names or pb.name not in skeleton or not pose_math.supports(pb):
+                continue
+            # Unkeyed links carry the parent's residual to keyed descendants.
+            attachments[pb.name] = any(pb.path_from_id(prop) in paths for prop in (
+                'location', 'scale', 'rotation_quaternion', 'rotation_euler', 'rotation_axis_angle'))
+            pending.append(pb)
+    return attachments
+
+
+def _inv_4x4_batch(mats: np.ndarray) -> np.ndarray:
+    """Vectorized 4x4 inverse with mathutils inverted_safe fallback on singular rows."""
+    dets = np.linalg.det(mats[:, :3, :3])
+    singular = np.abs(dets) < 1e-12
+    out = np.empty_like(mats)
+    ok = ~singular
+    if np.any(ok):
+        out[ok] = np.linalg.inv(mats[ok])
+    if np.any(singular):
+        for idx in np.flatnonzero(singular):
+            out[idx] = np.asarray(Matrix(mats[idx]).inverted_safe(), dtype=np.float64)
+    return out
+
+
+def _stash_fk_samples(obj, names, attachments, samples, writer, local_at_collapse, residuals=None):
+    """Solve parent first, carrying the matrix the keyed transform can reproduce."""
+    frames = list(samples.keys())
+    n_frames = len(frames)
+    if not n_frames:
+        return
+
+    world_cache = {}
+
+    def world_arr(bone_name):
+        arr = world_cache.get(bone_name)
+        if arr is None:
+            arr = np.array([samples[f][bone_name] for f in frames], dtype=np.float64)
+            world_cache[bone_name] = arr
+        return arr
+
+    # Carry forward any residuals produced by the evaluated fallback path.
+    actual_world = {}
+    if residuals:
+        for bone_name, res_map in residuals.items():
+            if not res_map:
+                continue
+            arr = world_arr(bone_name).copy()
+            for i, f in enumerate(frames):
+                if f in res_map:
+                    arr[i] = np.asarray(res_map[f], dtype=np.float64) @ arr[i]
+            actual_world[bone_name] = arr
+
+    for name in names + list(attachments):
+        pb = obj.pose.bones[name]
+        parent = pb.parent.name if pb.parent else None
+        parent_actual = actual_world.get(parent)
+        is_attachment = name in attachments
+        if is_attachment:
+            if parent_actual is None:
+                continue
+            if not attachments[name]:
+                actual_world[name] = parent_actual @ _inv_4x4_batch(world_arr(parent)) @ world_arr(name)
+                continue
+
+        offset = np.asarray(pose_math.offset_matrix(pb.bone), dtype=np.float64)
+        target = world_arr(name)
+        raw_base = (world_arr(parent) @ offset) if parent else np.broadcast_to(offset, (n_frames, 4, 4))
+        base = (parent_actual @ offset) if parent_actual is not None else raw_base
+
+        collapse_local = {}
+        collapsed_rotations = {}
+        if local_at_collapse:
+            for i, f in enumerate(frames):
+                entry = local_at_collapse.get((f, name))
+                if entry is not None:
+                    if entry[0] is not None:
+                        collapse_local[i] = entry[0]
+                    if entry[1] is not None:
+                        collapsed_rotations[i] = entry[1]
+
+        basis = _inv_4x4_batch(base) @ target
+        for i, mat in collapse_local.items():
+            basis[i] = np.asarray(mat, dtype=np.float64)
+
+        shear_mask = pose_math.has_shear_batch(basis)
+        if collapse_local:
+            for i in collapse_local:
+                shear_mask[i] = False
+
+        trans = np.empty((n_frames, 3), dtype=np.float64)
+        quats = np.empty((n_frames, 4), dtype=np.float64)
+        scales = np.empty((n_frames, 3), dtype=np.float64)
+
+        no_shear = ~shear_mask
+        if np.any(no_shear):
+            t_ns, q_ns, s_ns = pose_math.decompose_batch(basis[no_shear])
+            trans[no_shear] = t_ns
+            quats[no_shear] = q_ns
+            scales[no_shear] = s_ns
+
+        if np.any(shear_mask):
+            fitted_s, t_s, q_s, s_s = pose_math.fit_sheared_bases_batch(
+                base[shear_mask], target[shear_mask], basis[shear_mask])
+            trans[shear_mask] = t_s
+            quats[shear_mask] = q_s
+            scales[shear_mask] = s_s
+            actual = target.copy()
+            actual[shear_mask] = base[shear_mask] @ fitted_s
+            actual_world[name] = actual
+
+        changed = None
+        if is_attachment:
+            changed = set()
+            valid = np.ones(n_frames, dtype=bool)
+            for i in collapse_local:
+                valid[i] = False
+            if np.any(valid):
+                orig_basis = _inv_4x4_batch(raw_base[valid]) @ target[valid]
+                o_loc, o_quat, o_scale = pose_math.decompose_batch(orig_basis)
+                loc_diff = np.max(np.abs(trans[valid] - o_loc), axis=0)
+                scl_diff = np.max(np.abs(scales[valid] - o_scale), axis=0)
+                for idx in range(3):
+                    if loc_diff[idx] > 1e-5:
+                        changed.add(('location', idx))
+                    if scl_diff[idx] > 1e-5:
+                        changed.add(('scale', idx))
+                q_v = quats[valid]
+                dots = np.sum(q_v * o_quat, axis=1, keepdims=True)
+                q_aligned = np.where(dots < 0.0, -q_v, q_v)
+                if np.max(np.linalg.norm(q_aligned - o_quat, axis=1)) > 1e-6:
+                    changed.add('rotation')
+            if not changed:
+                continue
+
+        writer.stash_trs_batch(
+            pb, frames, trans, quats, scales,
+            components=changed,
+            collapsed_rotations=collapsed_rotations or None,
+        )
+
+
+def sample_times(obj, start, end, *, strips=(), step=4):
+    """Include authored subframes and base sample times over [start, end]."""
+    from ...anim.fcurve_compat import get_fcurves_for_assigned_slot, slot_curves
+    times = {i / step for i in range(int(start) * step, int(end) * step + 1)}
+    for owner in (obj, obj.data):
+        for fc in get_fcurves_for_assigned_slot(owner):
+            times.update(k.co.x for k in fc.keyframe_points if start <= k.co.x <= end)
+    for strip in strips:
+        for fc in slot_curves(strip.action, strip.action_slot):
+            for k in fc.keyframe_points:
+                times.update(_strip_scene_times(strip, k.co.x, start, end))
+    return _coalesce_times(times)
+
+
+def set_sample_frame(scene, frame):
+    whole = math.floor(frame)
+    scene.frame_set(whole, subframe=frame - whole)
+
+
+def bake(context, obj, names, start, end, clear_constraints=True, *, strips=(), preserve_subframes=False):
     """Sample first, then write local FK keys derived from the sampled matrices.
 
     The sample pass has to evaluate the constrained IK pose once per frame.
@@ -2163,7 +2432,7 @@ def bake(context, obj, names, start, end, clear_constraints=True):
     else:
         body = None
     names.sort(key=lambda n: len(obj.pose.bones[n].parent_recursive))
-    original = context.scene.frame_current
+    original = (context.scene.frame_current, context.scene.frame_subframe)
     paused = rig._IK_FK_MUTE_SYNC_PAUSED
     rig.pause_ik_fk_mute_sync(True)
     constraints = [(pb, con, con.mute) for pb, con, _ in outputs(obj) if pb.name in names]
@@ -2171,73 +2440,203 @@ def bake(context, obj, names, start, end, clear_constraints=True):
     if body:
         constraints.append((root, body, body.mute))
     samples = {}
-    previous = {}
     sampled = _bake_reference_names(obj, names)
     try:
-        with rig._disable_autokey(context), anim_layers_compat.layer_edit_session(obj, context):
-            for frame in range(int(start), int(end) + 1):
-                context.scene.frame_set(frame)
-                context.view_layer.update()
-                samples[frame] = {n: obj.pose.bones[n].matrix.copy() for n in sampled}
+        from contextlib import nullcontext
+        layered = anim_layers_compat.anim_layers_enabled(obj)
+        session = nullcontext() if strips else anim_layers_compat.layer_edit_session(
+            obj, context, frame_range=(start, end), strict=True, preserve_subframes=preserve_subframes)
+        with rig._disable_autokey(context), session:
+            attachments = _bake_attachments(obj, names, strips)
+            sampled.extend(attachments)
+            outputs_to_mute = {con for _, con, _ in constraints}
+            remaining = [con for n in names for con in obj.pose.bones[n].constraints
+                         if con not in outputs_to_mute]
+            arithmetic = _arithmetic_bake_ok(obj, names)
+            local_at_collapse = {}
+            fk_active = set()
+            has_keyed_attachments = any(attachments.values())
+            base_step = (4 if layered else (2 if strips else 1)) if preserve_subframes else 1
+            times = sample_times(obj, start, end, strips=strips, step=base_step)
+
+            # Pre-resolve bone references and constraints once outside the per-frame loop.
+            pose_bones = {n: obj.pose.bones[n] for n in sampled}
+            name_bones = [(n, pose_bones[n], [c for c in pose_bones[n].constraints if c in outputs_to_mute],
+                           pose_bones[n].parent.name if pose_bones[n].parent else None)
+                          for n in names]
+            att_bones = [(n, pose_bones[n], pose_bones[n].parent.name if pose_bones[n].parent else None)
+                         for n in attachments]
+            constrained_att = [(n, pose_bones[n]) for n in attachments if pose_bones[n].constraints]
+            active_parents = list(dict.fromkeys(
+                p for _, _, _, p in name_bones if p is not None
+            ) | dict.fromkeys(
+                p for _, _, p in att_bones if p is not None
+            ))
+
+            # Subdivide intervals where limbs rotate or translate quickly
+            # while the live rig is available, before muting any constraints.
+            def capture(frame):
+                nonlocal arithmetic
+                set_sample_frame(context.scene, frame)
+                frame_mats = {n: pb.matrix.copy() for n, pb in pose_bones.items()}
+                samples[frame] = frame_mats
+                collapsed_parents = None
+                for p in active_parents:
+                    if abs(frame_mats[p].to_3x3().determinant()) < 1e-12:
+                        if collapsed_parents is None:
+                            collapsed_parents = set()
+                        collapsed_parents.add(p)
+
+                for n, pb, ik_cons, p_name in name_bones:
+                    if not ik_cons or any(con.mute or con.influence < 1.0 - 1e-6 for con in ik_cons):
+                        fk_active.add(n)
+                    # Only read pb.matrix_basis / pb.scale / pb.rotation_* when no
+                    # active constraint is overriding the bone's local FK channels.
+                    if all(con.mute or con.influence == 0 for con in pb.constraints):
+                        local = pb.matrix_basis.copy() if (collapsed_parents and p_name in collapsed_parents) else None
+                        rotation = None
+                        if min(abs(v) for v in pb.scale) < 1e-8:
+                            if pb.rotation_mode == 'QUATERNION':
+                                rotation = pb.rotation_quaternion.copy()
+                            elif pb.rotation_mode == 'AXIS_ANGLE':
+                                from mathutils import Quaternion
+                                angle, *axis = pb.rotation_axis_angle
+                                rotation = Quaternion(axis, angle)
+                            else:
+                                rotation = pb.rotation_euler.to_quaternion()
+                        if local is not None or rotation is not None:
+                            local_at_collapse[frame, n] = local, rotation
+
+                for n, pb, p_name in att_bones:
+                    if n not in attachments:
+                        continue
+                    local = pb.matrix_basis.copy() if (collapsed_parents and p_name in collapsed_parents) else None
+                    rotation = None
+                    if min(abs(v) for v in pb.scale) < 1e-8:
+                        if pb.rotation_mode == 'QUATERNION':
+                            rotation = pb.rotation_quaternion.copy()
+                        elif pb.rotation_mode == 'AXIS_ANGLE':
+                            from mathutils import Quaternion
+                            angle, *axis = pb.rotation_axis_angle
+                            rotation = Quaternion(axis, angle)
+                        else:
+                            rotation = pb.rotation_euler.to_quaternion()
+                    if local is not None or rotation is not None:
+                        local_at_collapse[frame, n] = local, rotation
+
+                if arithmetic and any(not con.mute and con.influence != 0 for con in remaining):
+                    arithmetic = False
+                # A constraint at zero influence is inert. Check the whole
+                # clip because influence and mute can themselves be animated.
+                if constrained_att:
+                    dropped = False
+                    for n, pb in list(constrained_att):
+                        if n in attachments and any(not con.mute and con.influence != 0 for con in pb.constraints):
+                            del attachments[n]
+                            dropped = True
+                    if dropped:
+                        for n in list(attachments):
+                            p_name = pose_bones[n].parent.name
+                            if p_name not in names and p_name not in attachments:
+                                del attachments[n]
+
+            for frame in times:
+                capture(frame)
+            if preserve_subframes and not layered:
+                # Check if any limb bone actually experiences shear under parent scaling;
+                # only then will keyed attachments need compensation keys.
+                has_limb_shear = False
+                if has_keyed_attachments:
+                    for n, pb, _, p_name in name_bones:
+                        off = pose_math.offset_matrix(pb.bone)
+                        for f in times:
+                            base_m = samples[f][p_name] @ off if p_name else off
+                            if pose_math.has_shear(base_m.inverted_safe() @ samples[f][n]):
+                                has_limb_shear = True
+                                break
+                        if has_limb_shear:
+                            break
+                if has_keyed_attachments and has_limb_shear:
+                    # Sheared attachments can carry steep authored Bezier curves that
+                    # get re-keyed during residual compensation; sample at eighth frames.
+                    extra = [t for t in _coalesce_times(
+                        set(times).union(i / 8 for i in range(int(start) * 8, int(end) * 8 + 1)))
+                        if t not in samples]
+                    for frame in extra:
+                        capture(frame)
+                    times = sorted(samples)
+                lim_coarse = math.cos(math.radians(4.0) / 2)
+                lim_fine = math.cos(math.radians(12.0) / 2)
+                trans_sq = 0.05 * 0.05
+                quats_by_frame = {f: {n: samples[f][n].to_quaternion() for n in names} for f in times}
+                pairs = list(zip(times, times[1:]))
+                while pairs:
+                    left, right = pairs.pop()
+                    span = right - left
+                    if span <= 2 * MIN_KEY_GAP:
+                        continue
+                    ql, qr = quats_by_frame[left], quats_by_frame[right]
+                    if span > 0.25 + 1e-6:
+                        need = any(
+                            abs(ql[n].dot(qr[n])) < lim_coarse
+                            or (samples[left][n].translation - samples[right][n].translation).length_squared > trans_sq
+                            for n in names
+                        )
+                    else:
+                        need = any(abs(ql[n].dot(qr[n])) < lim_fine for n in names)
+                    if need:
+                        middle = (left + right) / 2
+                        capture(middle)
+                        quats_by_frame[middle] = {n: samples[middle][n].to_quaternion() for n in names}
+                        pairs.extend(((left, middle), (middle, right)))
+                samples = dict(sorted(samples.items()))
             for _, con, _ in constraints:
                 con.mute = True
-            if _arithmetic_bake_ok(obj, names):
-                writer = PoseKeyWriter(obj)
-                for frame, matrices in samples.items():
-                    for n in names:
-                        pb = obj.pose.bones[n]
-                        parent = pb.parent
-                        basis = pose_math.basis_from_world(
-                            pb, matrices[n],
-                            matrices.get(parent.name) if parent is not None else None)
-                        if basis is None:
-                            raise RuntimeError(
-                                f'{n}: no arithmetic basis despite passing the '
-                                'eligibility check')
-                        writer.stash_matrix_basis(pb, frame, basis)
-                writer.flush()
+            writer = PoseKeyWriter(obj, continuous_euler=True)
+            preserve = set(attachments)
+            if arithmetic:
+                _stash_fk_samples(obj, names, attachments, samples, writer, local_at_collapse)
             else:
+                preserve.update(n for n in names if n in fk_active)
+                residuals = {}
                 for frame, matrices in samples.items():
-                    context.scene.frame_set(frame)
+                    set_sample_frame(context.scene, frame)
                     for n in names:
                         pb = obj.pose.bones[n]
                         pb.matrix = matrices[n]
                         context.view_layer.update()
-                        _key(pb, frame, previous)
-            if clear_constraints:
-                for pb, con, _ in constraints:
-                    con.driver_remove('influence')
-                    pb.constraints.remove(con)
-                if body:
-                    ik_floor_contact.remove_body(obj)
-            else:
-                # Caller is baking away IK; leave the output disabled.
-                for _, con, _ in constraints:
-                    con.mute = True
+                        writer.stash_pose_bone(pb, frame)
+                        if any(abs(x-y) > 1e-5 for a, b in zip(pb.matrix, matrices[n])
+                               for x, y in zip(a, b)):
+                            residuals.setdefault(n, {})[frame] = pb.matrix @ matrices[n].inverted_safe()
+                _stash_fk_samples(obj, [], attachments, samples, writer, local_at_collapse, residuals)
+            held = _stepped_limbs(obj, names, strips=strips, fk_active=fk_active, start=start, end=end)
+            for n in attachments:
+                if obj.pose.bones[n].parent.name in held:
+                    held[n] = held[obj.pose.bones[n].parent.name]
+            writer.flush(strict=True, preserve_groups=preserve, stepped_groups=held)
+        # Layer write-back happens on context exit. Keep the rig recoverable
+        # until that succeeds too. Bulk callers restore the muted outputs.
+        if clear_constraints:
+            for pb, con, _ in constraints:
+                con.driver_remove('influence')
+                pb.constraints.remove(con)
+            if body:
+                ik_floor_contact.remove_body(obj)
     except Exception:
         for _, con, was_muted in constraints:
             con.mute = was_muted
         raise
     finally:
         rig.pause_ik_fk_mute_sync(paused)
-        context.scene.frame_set(original)
+        context.scene.frame_set(original[0], subframe=original[1])
         context.view_layer.update()
     return len(samples) * len(names)
 
 
-def remove(context, obj, limbs='BOTH', targets=None):
-    from .. import create_animation_rig as rig
-    from ...anim.fcurve_compat import get_all_action_fcurves, remove_fcurve
+def ik_bone_names(obj, limbs='BOTH', targets=None):
+    """Every independent-IK control and helper bone name for the selected limbs."""
     jobs = [job for job in chains(obj, limbs) if targets is None or job[2] in targets]
-    affected = {n for _,group,_,_ in jobs for n in limb_path(obj,group)}
-    from ...core.blender_compat import set_pose_bone_hidden
-    rig._migrate_ik_pose_visibility(obj)
-    for kind, group, _, _ in jobs:
-        toes = connected_toe_bones(obj, group) if kind == 'LEGS' else ()
-        for name in (*limb_path(obj, group), *toes):
-            set_pose_bone_hidden(obj.pose.bones.get(name), bool(obj.data.bones[name].get('sub_component_hidden')))
-    from . import ik_floor_contact
-    ik_floor_contact.remove(context, obj, controls={job[2] for job in jobs})
     names = {prefix + name
              for _, group, _, _ in jobs
              for name in limb_path(obj, group)
@@ -2251,6 +2650,26 @@ def remove(context, obj, limbs='BOTH', targets=None):
             articulation = toe_articulation(obj, group)
             if articulation:
                 names.update(articulation[:2])
+    return names
+
+
+def remove(context, obj, limbs='BOTH', targets=None):
+    from .. import create_animation_rig as rig
+    from ...anim.fcurve_compat import slot_curves, remove_fcurve
+    jobs = [job for job in chains(obj, limbs) if targets is None or job[2] in targets]
+    affected = {n for _,group,_,_ in jobs for n in limb_path(obj,group)}
+    from ...core.blender_compat import set_pose_bone_hidden
+    rig._migrate_ik_pose_visibility(obj)
+    for kind, group, _, _ in jobs:
+        toes = connected_toe_bones(obj, group) if kind == 'LEGS' else ()
+        for name in (*limb_path(obj, group), *toes):
+            set_pose_bone_hidden(obj.pose.bones.get(name), bool(obj.data.bones[name].get('sub_component_hidden')))
+    from . import ik_floor_contact
+    ik_floor_contact.remove(context, obj, controls={job[2] for job in jobs})
+    names = ik_bone_names(obj, limbs=limbs, targets=targets)
+    for kind, group, _, _ in jobs:
+        controls = foot_controls(group, obj) if kind == 'LEGS' else None
+        if controls:
             for name in connected_toe_bones(obj, group):
                 toe = obj.pose.bones[name]
                 con = toe.constraints.get(TOE_OUTPUT)
@@ -2280,8 +2699,10 @@ def remove(context, obj, limbs='BOTH', targets=None):
         for curve in list(obj.animation_data.drivers):
             if curve.data_path.startswith(paths):
                 obj.animation_data.drivers.remove(curve)
-    for action in rig._iter_armature_actions(obj):
-        for fc in list(get_all_action_fcurves(action, id_type='OBJECT')):
+    from ...anim.layers import anim_layers_compat
+    action, slot = anim_layers_compat.viewport_driving_action(obj)
+    if action:
+        for fc in slot_curves(action, slot):
             if paths and fc.data_path.startswith(paths):
                 remove_fcurve(action, fc, id_type='OBJECT')
     if targets is None:

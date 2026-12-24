@@ -77,8 +77,10 @@ assert empty.animation_data is None
 for other in bpy.context.view_layer.objects:
     other.select_set(other == arma)
 bpy.context.view_layer.objects.active = arma
-for panel in ('SUB_PT_import_anim', 'SUB_PT_export_anim', 'SUB_PT_animation_tools'):
+for panel, io_mode in (('SUB_PT_import_anim', 'IMPORT'), ('SUB_PT_import_anim', 'EXPORT'), ('SUB_PT_animation_tools', None)):
+    if io_mode is not None:
+        scene.sub_scene_properties.anim_io_mode = io_mode
     log = F.draw_panel(panel)
-    assert not any(c[0] == 'popover' for c in log), panel
-    assert not any(c[0] == 'operator' and c[1] and c[1][0] == 'wm.call_panel' for c in log), panel
+    assert not any(c[0] == 'popover' for c in log), (panel, io_mode)
+    assert not any(c[0] == 'operator' and c[1] and c[1][0] == 'wm.call_panel' for c in log), (panel, io_mode)
 print('anim layers snapshot: OK')

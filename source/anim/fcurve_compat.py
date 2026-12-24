@@ -117,8 +117,6 @@ def _find_fcurve_in_channelbag(channelbag, fcurve):
     for fc in channelbag.fcurves:
         if fc == fcurve:
             return fc
-        if fc.data_path == fcurve.data_path and fc.array_index == fcurve.array_index:
-            return fc
     return None
 
 
@@ -843,6 +841,20 @@ def ensure_fcurve_for_datablock(
     )
 
 
+def slot_curves(action, slot):
+    """Never fall through to a different object's channels for an empty slot."""
+    if action is None:
+        return []
+    if uses_legacy_action_fcurves(action):
+        return list(action.fcurves)
+    if slot is None:
+        if len(action.slots) > 1:
+            raise RuntimeError(f"Select an action slot for {action.name} before baking")
+        return get_all_action_fcurves(action)
+    return [fc for layer in action.layers for strip in layer.strips
+            if (bag := strip.channelbag(slot, ensure=False)) is not None for fc in bag.fcurves]
+
+
 def get_fcurves_for_assigned_slot(id_data) -> list:
     """F-Curves from the channelbag currently driving id_data, if any."""
     anim = getattr(id_data, "animation_data", None) if id_data is not None else None
@@ -856,7 +868,23 @@ def get_fcurves_for_assigned_slot(id_data) -> list:
             return list(channelbag.fcurves)
     except Exception:
         pass
-    return list(get_all_action_fcurves(anim.action, id_type=id_type_for_id_data(id_data)))
+    return slot_curves(anim.action, getattr(anim, 'action_slot', None))
+
+
+def writable_bake_curves(id_data, paths, *, source=None, check_mute=True):
+    """Check every destination before an IK bake replaces any existing keys."""
+    curves = {}
+    for fc in (get_fcurves_for_assigned_slot(id_data) if source is None else source):
+        if fc.data_path not in paths:
+            continue
+        if check_mute and (fc.mute or (fc.group and fc.group.mute)):
+            raise RuntimeError(f"Cannot bake muted channel {fc.data_path}[{fc.array_index}]")
+        if fc.lock or (fc.group and fc.group.lock):
+            raise RuntimeError(f"Cannot bake locked channel {fc.data_path}[{fc.array_index}]")
+        if fc.sampled_points:
+            raise RuntimeError(f"Convert sampled channel {fc.data_path}[{fc.array_index}] to keys before baking")
+        curves[fc.data_path, fc.array_index] = fc
+    return curves
 
 
 def remove_fcurve(action: bpy.types.Action, fcurve: bpy.types.FCurve, id_type: str = 'OBJECT'):

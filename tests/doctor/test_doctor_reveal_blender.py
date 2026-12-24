@@ -29,18 +29,16 @@ with patch.object(ui, 'run_checks', return_value=[result]), patch.object(ui, 're
     assert ui.preflight(bpy.context, reporter, 'ANIM')
     reveal.assert_not_called()
 
-bpy.context.scene.sub_panel_presets_index = 1
-preset = presets._active_preset(bpy.context.scene)
-entry = next(entry for entry in preset.panels if entry.panel_id == ui.PANEL_ID)
-entry.enabled = False
-before = {entry.panel_id: entry.enabled for entry in preset.panels}
+ssp = bpy.context.scene.sub_scene_properties
+ssp.ui_hub_tab = 'MODEL'
+hub = importlib.import_module(MODULE + '.source.ui.studio_hub')
+assert not hub.panel_in_active_tab(bpy.context, ui.PANEL_ID)
 state.show_errors = state.show_warnings = state.show_info = False
 state.panel_expanded = False
 with patch.object(bpy.app.timers, 'register') as register:
     ui.reveal_export_doctor(bpy.context)
     callback = register.call_args.args[0]
-assert entry.enabled and presets.panel_allowed(bpy.context, ui.PANEL_ID)
-assert all(entry.enabled == before[entry.panel_id] for entry in preset.panels if entry.panel_id != ui.PANEL_ID)
+assert ssp.ui_hub_tab == 'PREP' and hub.panel_in_active_tab(bpy.context, ui.PANEL_ID)
 assert state.show_errors and state.show_warnings and state.show_info
 assert state.panel_expanded
 assert 'HIDE_HEADER' in ui.SUB_PT_smash_export_doctor.bl_options

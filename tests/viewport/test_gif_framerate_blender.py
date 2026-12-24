@@ -22,6 +22,7 @@ for mode, end, count, fps in (('30', 1, 1, 30), ('30', 60, 30, 30), ('30_HALF', 
         encoder.assert_called_once_with('unused.gif', fps)
         assert operator._gif_total == count, (mode, operator._gif_total)
         assert operator._gif_original == (7, 0.25)
+        capture.SUB_OP_gif_or_photo._stop_gif_timer(operator, context)
 
 # The dialog defaults to the option that plays like the timeline.
 assert [item[0] for item in capture.GIF_MODE_ITEMS] == ['60', '30_HALF', '30']
@@ -111,7 +112,6 @@ class DummyEncoder:
 class DummyOp:
     gif_fps = '60'
     report = lambda self, *_a, **_kw: None
-    _gif_status = capture.SUB_OP_gif_or_photo._gif_status
     _gif_progress = capture.SUB_OP_gif_or_photo._gif_progress
     _stop_gif_timer = capture.SUB_OP_gif_or_photo._stop_gif_timer
     _restore_after_gif = capture.SUB_OP_gif_or_photo._restore_after_gif
@@ -167,6 +167,18 @@ with patch.object(capture, '_new_temp_path', return_value='unused2.gif'), \
     assert live._capture_playing is True
     assert op2._cancel_gif(ctx) == {'CANCELLED'}
     assert live._capture_playing is False
+
+# Blender calls cancel() directly on external abort, without an Esc event.
+progress = importlib.import_module(MODULE + '.source.core.progress')
+with patch.object(capture, '_new_temp_path', return_value='unused3.gif'), patch.object(
+        capture, '_new_gif_encoder', return_value=DummyEncoder()):
+    op = DummyOp()
+    assert capture.SUB_OP_gif_or_photo._begin_gif(op, ctx) == {'RUNNING_MODAL'}
+    assert progress.operation_in_progress()
+    assert capture.SUB_OP_gif_or_photo.execute(DummyOp(), ctx) == {'CANCELLED'}
+    capture.SUB_OP_gif_or_photo.cancel(op, ctx)
+    assert not progress.operation_in_progress()
+    assert not live._capture_playing
 
 arm.sub_live_swing_enabled = False
 print('60 / 30 half / 30 full FPS GIF timing, encoder, and 60 Hz live swing physics capture tests passed')

@@ -92,6 +92,22 @@ def _update_auto_load_anim_objects(self, context):
         pass
 
 
+def _update_ui_hub_tab(self, context):
+    try:
+        from ..ui.studio_hub import on_hub_tab_update
+        on_hub_tab_update(self, context)
+    except Exception:
+        pass
+
+
+def _update_model_tools_tab_object(self, context):
+    try:
+        from ..ui.misc_panel import clear_model_tools_tab_override
+        clear_model_tools_tab_override()
+    except Exception:
+        pass
+
+
 def _update_anim_preview_objects(self, context):
     try:
         from ..anim import anim_preview_objects
@@ -787,7 +803,7 @@ class SubSceneProperties(PropertyGroup):
     eye_look_live_preview: BoolProperty(
         name="Live Preview",
         description=(
-            "Show eye look in Solid Texture and Material Preview. Does not run in "
+            "Show eye look in Solid (Texture or Smash) and Material Preview. Does not run in "
             "Rendered shading (that would restart EEVEE/Cycles sampling). Works with "
             "BL_EyeLook and imported EyeL/EyeR CustomVector31 anims. Bake still has "
             "to run to create the keyframes export reads"
@@ -814,6 +830,32 @@ class SubSceneProperties(PropertyGroup):
         name="Pupil Centre UV",
         description="The UV the pupil scales about, when Auto Pupil Centre is off",
         size=2, default=(0.5, 0.5), soft_min=0.0, soft_max=1.0,
+    )
+    model_tools_mode: EnumProperty(
+        name="Model Tools Tab",
+        description="Show the Model Tools for meshes or for armatures",
+        items=(
+            ("MESH", "Mesh", "Weights, vertex groups, geometry, and shape keys", "MESH_DATA", 0),
+            ("ARMATURE", "Armature", "Bones, rolls, and the Magic Exo Skel Maker", "ARMATURE_DATA", 1),
+        ),
+        default="MESH",
+    )
+    model_tools_tab_object: StringProperty(
+        name="Model Tools Tab Object",
+        description="Active object when the Model Tools tab was last picked by hand",
+        default="",
+        update=_update_model_tools_tab_object,
+    )
+    eye_look_step: EnumProperty(
+        name="Eye Look Step",
+        description="Which step of the Eye Look workflow the panel shows",
+        items=(
+            ("SETUP", "Set Up", "Give EyeL/EyeR a CustomVector31 so the eyes can be aimed", 0),
+            ("BONES", "Add Bones", "Add the BL_EyeLook control bones", 1),
+            ("AIM", "Aim", "Pose the control bones and tune how they aim the eyes", 2),
+            ("BAKE", "Bake", "Write the look to CustomVector31 keyframes so it exports", 3),
+        ),
+        default="SETUP",
     )
     eye_look_mode: EnumProperty(
         name="Aim Mode",
@@ -1095,6 +1137,66 @@ class SubSceneProperties(PropertyGroup):
         ),
         default="raygun",
         update=_update_anim_preview_objects,
+    )
+    ui_hub_tab: EnumProperty(
+        name="Studio Hub Tab",
+        description="Active workflow tab in the Ultimate sidebar",
+        items=(
+            ("MODEL", "Model", "Model I/O, Materials, Model Tools, and Collection Presets", "MESH_CUBE", 0),
+            ("ANIM", "Anim", "Animation I/O, Raw Animations, Poses, Mirror, Loop Lab, and Retargeting", "ACTION", 1),
+            ("RIG", "Rig", "Animation Rig, IK Tools, Facial & Eye Look, and Swing Physics", "ARMATURE_DATA", 2),
+            ("PREP", "Prep", "Export Doctor, Bulk Animation Files, Smash Viewport, and Hashes", "TOOL_SETTINGS", 3),
+            ("STAGE", "Stage", "Stage Render Folder, Light Sets, Cubemap, SHPC Anim, and Battlefield Reference", "WORLD", 4),
+        ),
+        default="MODEL",
+        update=_update_ui_hub_tab,
+    )
+    model_io_mode: EnumProperty(
+        name="Model I/O Mode",
+        description="Switch between Model Import and Model Export",
+        items=(
+            ("IMPORT", "Import", "Import Smash Ultimate models", "IMPORT", 0),
+            ("EXPORT", "Export", "Export Smash Ultimate models", "EXPORT", 1),
+        ),
+        default="IMPORT",
+    )
+    anim_io_mode: EnumProperty(
+        name="Animation I/O Mode",
+        description="Switch between Animation Import, Animation Export, and Raw Animations",
+        items=(
+            ("IMPORT", "Import", "Import .nuanmb animations", "IMPORT", 0),
+            ("EXPORT", "Export", "Export .nuanmb animations", "EXPORT", 1),
+            ("RAW", "Raw", "Import or export sparse .rawanim files", "FILE_BLANK", 2),
+        ),
+        default="IMPORT",
+    )
+    rig_panel_mode: EnumProperty(
+        name="Rig Panel Mode",
+        description="Switch between Animation Rig and IK Tools",
+        items=(
+            ("RIG", "Anim Rig", "Create, customize, and bake the Animation Rig", "OUTLINER_OB_ARMATURE", 0),
+            ("IK", "IK Tools", "Create IK bones, floor contact, pin in place, and Bulk IK", "BONE_DATA", 1),
+        ),
+        default="RIG",
+    )
+    pose_panel_mode: EnumProperty(
+        name="Pose Library Mode",
+        description="Switch between Idle Pose Library and User Poses",
+        items=(
+            ("IDLE", "Idle Library", "Apply idle poses from the active animation folder", "ARMATURE_DATA", 0),
+            ("USER", "User Poses", "Save and apply your own custom poses", "POSE_HLT", 1),
+        ),
+        default="IDLE",
+    )
+    materials_panel_mode: EnumProperty(
+        name="Materials Panel Mode",
+        description="Switch between Material Re-Import, Copy Materials, and Attribute Renamer",
+        items=(
+            ("REIMPORT", "Re-Import", "Re-import .numatb materials and textures", "FILE_FOLDER", 0),
+            ("COPY", "Copy", "Copy materials from another armature", "COPYDOWN", 1),
+            ("RENAME", "Renamer", "Rename UV maps, color attributes, materials, and textures", "SORTALPHA", 2),
+        ),
+        default="REIMPORT",
     )
 
 

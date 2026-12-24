@@ -4,11 +4,12 @@ from bpy.props import BoolProperty, EnumProperty
 import logging
 
 from ..fcurve_compat import get_fcurves, remove_fcurve
+from ...core.progress import BatchOperator, Progress
 
 # Set up logging
 logger = logging.getLogger(__name__)
 
-class SUB_OT_reset_bone_locations(Operator):
+class SUB_OT_reset_bone_locations(BatchOperator, Operator):
     """Reset bone locations and scales to 0/1 at frame 1 and delete their keyframes for selected bones, except for hip/trans/rot bones"""
     bl_description = 'Reset bone locations and scales to 0/1 at frame 1 and delete their keyframes for selected bones, except for hip/trans/rot bones'
     bl_idname = "sub.reset_bone_locations"
@@ -36,50 +37,55 @@ class SUB_OT_reset_bone_locations(Operator):
         layout.prop(self, "reset_all_animations")
 
     def execute(self, context):
+        if self.reset_all_animations:
+            return BatchOperator.execute(self, context)
+        armature = context.object
+        from ..layers import anim_layers_compat
+        with anim_layers_compat.plain_action_mode(armature, context):
+            if not armature.animation_data or not armature.animation_data.action:
+                self.report({'ERROR'}, "Armature must have an action/animation")
+                return {'CANCELLED'}
+            return self._reset_bone_locations_for_action(context, armature, armature.animation_data.action)
+
+    def batch_steps(self, context):
         # Resets each action in place; Animation Layers stays on (paused).
         from ..layers import anim_layers_compat
         with anim_layers_compat.plain_action_mode(context.object, context):
-            return self._execute(context)
+            return (yield from self._execute(context))
 
     def _execute(self, context):
         armature = context.object
         original_action = armature.animation_data.action if armature.animation_data else None
         actions_to_process = []
 
-        if self.reset_all_animations:
-            # Find all actions that have FCurves for this armature's bones
-            bone_names = {bone.name for bone in armature.pose.bones}
-            for action in bpy.data.actions:
-                # Check if any fcurve in the action is for a bone in this armature
-                for fcurve in get_fcurves(action):
-                    if fcurve.data_path.startswith('pose.bones["'):
-                        bone_name = fcurve.data_path.split('"')[1]
-                        if bone_name in bone_names:
-                            actions_to_process.append(action)
-                            break
-        else:
-            if original_action:
-                actions_to_process = [original_action]
-            else:
-                self.report({'ERROR'}, "Armature must have an action/animation")
-                return {'CANCELLED'}
+        # Find all actions that have FCurves for this armature's bones
+        bone_names = {bone.name for bone in armature.pose.bones}
+        for action in bpy.data.actions:
+            # Check if any fcurve in the action is for a bone in this armature
+            for fcurve in get_fcurves(action):
+                if fcurve.data_path.startswith('pose.bones["'):
+                    bone_name = fcurve.data_path.split('"')[1]
+                    if bone_name in bone_names:
+                        actions_to_process.append(action)
+                        break
 
         results = []
-        for action in actions_to_process:
-            # Set the current action
+        try:
+            with Progress(context, total=len(actions_to_process), label='Resetting bones',
+                          cancellable=True, modal=getattr(self, '_batch_timer', None) is not None) as progress:
+                for index, action in enumerate(actions_to_process):
+                    if not (yield from progress.before_item(index, action.name)):
+                        if not results:
+                            return {'CANCELLED'}
+                        break
+                    if armature.animation_data:
+                        armature.animation_data.action = action
+                    results.append(self._reset_bone_locations_for_action(context, armature, action))
+        finally:
             if armature.animation_data:
-                armature.animation_data.action = action
-            # Call the original reset logic (copied from previous execute)
-            result = self._reset_bone_locations_for_action(context, armature, action)
-            results.append(result)
+                armature.animation_data.action = original_action
 
-        # Restore the original action
-        if armature.animation_data and original_action:
-            armature.animation_data.action = original_action
-
-        # Summarize results
-        if self.reset_all_animations:
-            self.report({'INFO'}, f"Reset bone locations for {len(results)} animation(s).")
+        self.report({'INFO'}, f"Reset bone locations for {len(results)} animation(s).")
         return {'FINISHED'}
 
     def _reset_bone_locations_for_action(self, context, armature, action):
@@ -154,7 +160,7 @@ class SUB_OT_reset_bone_locations(Operator):
                 self._remove_keyframes_for_bones(armature.animation_data.action, head_descendants)
         if original_mode != 'POSE':
             bpy.ops.object.mode_set(mode=original_mode.replace('_', ' ').title())
-        return 'FINISHED'
+        return {'FINISHED'}
     
     def _get_all_children_bones(self, parent_bone, armature):
         """Recursively get ALL descendants (children, grandchildren, etc.) of a parent bone"""

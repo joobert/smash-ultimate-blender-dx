@@ -13,12 +13,25 @@ RETIRED_PANEL_IDS = (
     'SUB_PT_ultimate_exo_skel',
     'ULTIMATE_PT_ActionsBinding', 'ULTIMATE_PT_ActionsConversion',
     'ULTIMATE_PT_ActionsAnimation',
+    'SUB_PT_export_model',
+    'SUB_PT_export_anim',
+    'SUB_PT_raw_animations',
+    'SUB_PT_attribute_renamer',
+    'SUB_PT_panel_presets',
 )
 
 
 def merged_panel_id(identifier):
     if identifier == 'SUB_PT_ultimate_exo_skel':
         return 'SUB_PT_model_tools'
+    if identifier == 'SUB_PT_export_model':
+        return 'SUB_PT_import_model'
+    if identifier in {'SUB_PT_export_anim', 'SUB_PT_raw_animations'}:
+        return 'SUB_PT_import_anim'
+    if identifier == 'SUB_PT_attribute_renamer':
+        return 'SUB_PT_reimport_materials'
+    if identifier == 'SUB_PT_panel_presets':
+        return 'SUB_PT_studio_hub'
     if identifier in RETIRED_PANEL_IDS:
         return 'SUB_PT_retargeting_main'
     return identifier
@@ -35,12 +48,8 @@ def unregister_retired_panels():
 def panel_doc_path(panel):
     module = type(panel).__module__
     name = type(panel).__name__
-    if 'attribute_renamer' in module:
-        return 'docs/attribute-renamer.md'
     if 'reimport_materials' in module:
         return 'docs/material-reimporter.md'
-    if name == 'SUB_PT_raw_animations':
-        return 'README.md#raw-animations'
     if 'motion_list' in module:
         return 'docs/motion-list.md'
     if 'loop_lab' in module:
@@ -51,12 +60,14 @@ def panel_doc_path(panel):
         anchor = 'retargeting'
     elif '.doctor' in module:
         anchor = 'export-doctor'
+    elif '.anim.bulk' in module:
+        anchor = 'bulk-animation-files'
     elif '.swing' in module:
         anchor = 'swing-physics'
     elif '.updater' in module:
         anchor = 'auto-updater'
-    elif 'panel_preset' in module:
-        anchor = 'panel-presets'
+    elif 'studio_hub' in module:
+        anchor = 'studio-hub'
     elif 'collection_preset' in module:
         anchor = 'armature-collection-presets'
     elif 'face_picker' in module or 'finger_sliders' in module:
@@ -72,7 +83,7 @@ def panel_doc_path(panel):
     elif 'helper_bone_data' in module:
         anchor = 'helper-bones-bl_'
     elif ('.exo' in module or '.model.tools' in module or 'model_tools' in name
-          or 'attribute_renamer' in module or 'vis_mesh_bake' in module):
+          or 'vis_mesh_bake' in module):
         anchor = 'model-tools'
     elif '.model' in module:
         anchor = 'model-folders-and-export-settings'
@@ -88,7 +99,7 @@ def panel_doc_path(panel):
         return 'docs/ik-fk-workflow.md'
     elif 'smash_viewport' in module:
         anchor = 'misc'
-    elif 'misc_utilities' in name:
+    elif 'misc_utilities' in name or 'eye_look' in name:
         anchor = 'misc'
     else:
         anchor = 'animation-tools'
@@ -113,5 +124,6 @@ def draw_panel_help(layout, panel):
     if not help_buttons_enabled():
         return
     row = layout.row(align=True)
+    row.alignment = 'RIGHT'
     row.scale_x = 1.0
     row.operator('wm.url_open', text='?', emboss=False).url = DOCS_ROOT + panel_doc_path(panel)

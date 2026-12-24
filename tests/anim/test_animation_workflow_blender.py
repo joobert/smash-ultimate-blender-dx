@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import importlib
 import tempfile
 import time
+from mathutils import Matrix
 
 # Reuse the isolated profile and actual add-on registration fixture.
 fixture = Path(__file__).resolve().parents[1] / 'core' / 'test_addon_registration_blender.py'
@@ -116,6 +117,25 @@ with tempfile.TemporaryDirectory() as folder:
     assert bpy.context.scene.frame_current == 4
     assert bpy.context.scene.frame_subframe == 0.5
 
+    # Esc at the next file boundary keeps completed imports and releases the UI.
+    progress = importlib.import_module(MODULE + '.source.core.progress')
+    paths = sorted(Path(folder).resolve().glob('*.nuanmb'))
+    succeeded = []
+    operator = SimpleNamespace(report=lambda *args: None, _batch_timer=object())
+    steps = import_anim.import_animation_steps(bpy.context, operator, paths, succeeded)
+    assert next(steps) is progress.SHOW_PROGRESS
+    assert not bpy.context.scene.tool_settings.use_keyframe_insert_auto
+    next(steps)
+    progress._stack[-1].request_cancel()
+    assert progress.finish_steps(steps) == (1, 0)
+    assert succeeded == paths[:1]
+    assert not progress._stack
+    assert bpy.context.scene.tool_settings.use_keyframe_insert_auto
+
+    result = bpy.ops.sub.drop_import(directory=folder, files=[{'name': path.name} for path in paths])
+    assert result == {'FINISHED'}
+    assert not progress._stack
+
 # Export must not use any UI, timer, or progress API, even in a GUI context.
 class NoExportUI:
     def __getattr__(self, name):
@@ -144,10 +164,102 @@ with tempfile.TemporaryDirectory() as folder:
 # Generator cancellation and temporary IK action restoration are covered by
 # test_ik_workflow_regressions_blender.py.
 
+reporter = SimpleNamespace(report=lambda *args: None)
+# Stacked clamped scales must not make child export depend on an
+# invertible world-space pose of the last frame.
+bpy.ops.object.armature_add(enter_editmode=True)
+chain = bpy.context.object
+parent = chain.data.edit_bones[0]
+for index in range(10):
+    child = chain.data.edit_bones.new(f'Joint{index}')
+    child.head = parent.tail
+    child.tail = child.head + parent.vector
+    child.parent = parent
+    parent = child
+bpy.ops.object.mode_set(mode='POSE')
+for bone in chain.pose.bones:
+    bone.scale = (0, 0, 0)
+    bone.keyframe_insert('scale', frame=1)
+bpy.ops.object.mode_set(mode='OBJECT')
+with tempfile.TemporaryDirectory() as folder:
+    path = Path(folder) / 'chain.nuanmb'
+    export.export_model_anim_fast(bpy.context, reporter, chain, str(path), True, False, False, 1, 1)
+    result = export.ssbh_data_py.anim_data.read_anim(str(path))
+    assert any(node.name == 'Joint9' for group in result.groups for node in group.nodes)
+
+# Exported bone parented under a non-exported BL_* control must use root space.
+bpy.ops.object.armature_add(enter_editmode=True)
+ctrl_rig = bpy.context.object
+helper = ctrl_rig.data.edit_bones[0]
+helper.name = 'BL_Master'
+trans = ctrl_rig.data.edit_bones.new('Trans')
+trans.head = (0, 0, 0)
+trans.tail = (0, 1, 0)
+trans.parent = helper
+bpy.ops.object.mode_set(mode='POSE')
+ctrl_rig.pose.bones['Trans'].location = (1.0, 2.0, 3.0)
+ctrl_rig.pose.bones['Trans'].keyframe_insert('location', frame=1)
+bpy.ops.object.mode_set(mode='OBJECT')
+bpy.ops.object.armature_add(enter_editmode=True)
+plain_rig = bpy.context.object
+plain_rig.data.edit_bones[0].name = 'Trans'
+plain_rig.data.edit_bones[0].head = (0, 0, 0)
+plain_rig.data.edit_bones[0].tail = (0, 1, 0)
+bpy.ops.object.mode_set(mode='POSE')
+plain_rig.pose.bones['Trans'].location = (1.0, 2.0, 3.0)
+plain_rig.pose.bones['Trans'].keyframe_insert('location', frame=1)
+bpy.ops.object.mode_set(mode='OBJECT')
+with tempfile.TemporaryDirectory() as folder:
+    p1, p2 = Path(folder) / 'ctrl.nuanmb', Path(folder) / 'plain.nuanmb'
+    export.export_model_anim_fast(bpy.context, reporter, ctrl_rig, str(p1), True, False, False, 1, 1)
+    export.export_model_anim_fast(bpy.context, reporter, plain_rig, str(p2), True, False, False, 1, 1)
+    assert p1.read_bytes() == p2.read_bytes()
+
 # The batch exporter's refresh leaves every listed action unchecked.
 bpy.context.view_layer.objects.active = obj
 assert bpy.ops.sub.refresh_actions() == {'FINISHED'}
 assert ssp.action_export_list and not any(item.export for item in ssp.action_export_list)
+
+# Object motion and existing Trans animation must compose in the exported pose.
+baker = importlib.import_module(MODULE + '.source.anim.retargeting.fast_bake')
+curves = importlib.import_module(MODULE + '.source.anim.fcurve_compat')
+for sparse in (False, True):
+    bpy.ops.object.armature_add()
+    rig = bpy.context.object
+    root = rig.pose.bones[0]
+    root.name = 'Trans'
+    for frame in (1, 3):
+        rig.location = (5 + frame, 2, 1)
+        rig.rotation_euler.z = frame * 0.2
+        rig.scale = (1 + frame * 0.1,) * 3
+        root.location.y = frame * 0.5
+        root.keyframe_insert('location', frame=frame)
+        for path in ('location', 'rotation_euler', 'scale'):
+            rig.keyframe_insert(path, frame=frame)
+    reference = []
+    for frame in range(1, 4):
+        bpy.context.scene.frame_set(frame)
+        reference.append(rig.matrix_world @ root.matrix)
+    # Every object component is keyed. Export must include the full motion,
+    # independent of which animated frame happened to be selected.
+    placement = Matrix.Identity(4)
+    pairs = baker.bake_visual_actions(bpy.context, rig, rig, [rig.animation_data.action],
+                                      parallel=False, skip_unkeyed=sparse)
+    paths = {fc.data_path for fc in curves.get_all_action_fcurves(pairs[0][1], id_type='OBJECT')}
+    assert paths and all(path.startswith('pose.bones["Trans"].') for path in paths), paths
+    for frame, expected in enumerate(reference, 1):
+        bpy.context.scene.frame_set(frame)
+        for actual, wanted in ((rig.matrix_world, placement), (rig.matrix_world @ root.matrix, expected)):
+            assert max(abs(a - b) for r, s in zip(actual, wanted) for a, b in zip(r, s)) < 2e-5
+    messages = []
+    reporter = SimpleNamespace(report=lambda type, message: messages.append(message))
+    with tempfile.TemporaryDirectory() as folder:
+        output = Path(folder) / 'root.nuanmb'
+        export.export_model_anim_fast(bpy.context, reporter, rig, str(output), True, False, False, 1, 3)
+        assert not any('Object Mode' in message for message in messages), messages
+        anim = export.ssbh_data_py.anim_data.read_anim(str(output))
+        values = next(n.tracks[0].values for g in anim.groups for n in g.nodes if n.name == 'Trans')
+        assert len(values) == 3 and list(values[0].translation) != list(values[-1].translation)
 
 addon_utils.disable(MODULE, default_set=False, handle_error=on_error)
 assert not errors, errors

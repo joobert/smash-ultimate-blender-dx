@@ -13,7 +13,7 @@ class SUB_PT_reimport_materials(Panel):
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = 'Ultimate'
-    bl_label = 'Material Re-Importer'
+    bl_label = 'Materials & Renamer'
     bl_options = {'DEFAULT_CLOSED'}
 
     @classmethod
@@ -27,39 +27,87 @@ class SUB_PT_reimport_materials(Panel):
         layout.use_property_split = False
 
         row = layout.row(align=True)
-        row.label(text='Select an Armature')
-        row = layout.row(align=True)
-        row.prop(ssp, 'material_reimport_arma', icon='ARMATURE_DATA')
-        if not ssp.material_reimport_arma:
-            return
-        if '' == ssp.material_reimport_folder:
-            row = layout.row(align=True)
-            row.operator('sub.mat_reimport_dir_selector', icon='ZOOM_ALL', text='Select folder w/ .NUMATB & textures')
+        row.scale_y = 1.15
+        row.prop(ssp, 'materials_panel_mode', expand=True)
+
+        col = layout.column()
+        mode = ssp.materials_panel_mode
+        if mode == 'RENAME':
+            self._draw_renamer(col, context)
         else:
-            row = layout.row(align=True)
-            row.label(text=f'Textures Folder= "{ssp.material_reimport_folder}"')
-            if '' == ssp.material_reimport_numatb_path:
-                row = layout.row(align=True)
-                row.alert = True
-                row.label(text='No .numatb file found!', icon='ERROR')
+            # Shared target armature for Re-Import and Copy modes.
+            split = col.split(factor=0.25, align=True)
+            split.alignment = 'RIGHT'
+            split.label(text='Target')
+            split.prop(ssp, 'material_reimport_arma', text='', icon='ARMATURE_DATA')
+            if not ssp.material_reimport_arma:
+                col.label(text='Pick a target armature above.', icon='INFO')
+            elif mode == 'COPY':
+                split = col.split(factor=0.25, align=True)
+                split.alignment = 'RIGHT'
+                split.label(text='Source')
+                split.prop(ssp, 'material_reimport_copy_source_arma', text='', icon='ARMATURE_DATA')
+                row = col.row(align=True)
+                row.enabled = ssp.material_reimport_copy_source_arma is not None
+                row.operator('sub.copy_materials_from_armature', icon='PASTEDOWN', text='Copy Materials to Target')
             else:
-                row = layout.row(align=True)
-                row.label(text=f'.numatb file: "{Path(ssp.material_reimport_numatb_path).name}"', icon='FILE')
-                row = layout.row(align=True)
-                row.operator('sub.mat_reimport_numatb_selector', icon='ZOOM_ALL', text='Re-select .numatb')
-                row = layout.row(align=True)
-            row = layout.row(align=True)
-            row.operator('sub.mat_reimport_dir_selector', icon='ZOOM_ALL', text='Re-Select folder')
-            row = layout.row(align=True)
-            row.operator('sub.reimport_materials', icon='IMPORT', text='Re-Import materials')
+                self._draw_reimport(col, ssp)
 
         layout.separator()
-        box = layout.box()
-        box.label(text='Copy materials from different armature', icon='MATERIAL')
-        row = box.row(align=True)
-        row.prop(ssp, 'material_reimport_copy_source_arma', icon='ARMATURE_DATA', text='Source')
-        row = box.row(align=True)
-        row.operator('sub.copy_materials_from_armature', icon='PASTEDOWN', text='Copy Materials')
+        self._draw_bsdf_footer(layout, context)
+
+    @staticmethod
+    def _draw_reimport(layout, ssp):
+        if '' == ssp.material_reimport_folder:
+            layout.operator('sub.mat_reimport_dir_selector', icon='FILE_FOLDER', text='Select .numatb & Textures Folder')
+            return
+        layout.label(text=f'Folder: "{ssp.material_reimport_folder}"', icon='FILE_FOLDER')
+        if '' == ssp.material_reimport_numatb_path:
+            row = layout.row(align=True)
+            row.alert = True
+            row.label(text='No .numatb file found!', icon='ERROR')
+        else:
+            layout.label(text=f'.numatb: "{Path(ssp.material_reimport_numatb_path).name}"', icon='FILE')
+        row = layout.row(align=True)
+        row.operator('sub.mat_reimport_dir_selector', icon='FILE_FOLDER', text='Folder')
+        if '' != ssp.material_reimport_numatb_path:
+            row.operator('sub.mat_reimport_numatb_selector', icon='FILE', text='.numatb')
+        row = layout.row(align=True)
+        row.scale_y = 1.2
+        row.operator('sub.reimport_materials', icon='IMPORT', text='Re-Import Materials')
+
+    @staticmethod
+    def _draw_renamer(layout, context):
+        col = layout.column(align=True)
+        col.enabled = context.mode in {'POSE', 'OBJECT'}
+        col.operator("sub.rename_mesh_attributes")
+        col.operator("sub.rename_material_to_mesh")
+        col.operator("sub.rename_texture_to_material")
+        if context.mode not in {'POSE', 'OBJECT'}:
+            layout.label(text='Object or Pose Mode only.', icon='INFO')
+        else:
+            info = layout.column(align=True)
+            info.scale_y = 0.85
+            info.label(text='Attributes: selected meshes.', icon='INFO')
+            info.label(text='Materials & textures: all in file.', icon='BLANK1')
+
+    @staticmethod
+    def _draw_bsdf_footer(layout, context):
+        from .convert_smash_material import (
+            find_target_armature as find_material_armature,
+            armature_has_converted_smash_materials,
+            armature_has_unconverted_smash_materials,
+        )
+        layout.label(text='Viewport Shading', icon='SHADING_RENDERED')
+        armature = find_material_armature(context)
+        row = layout.row()
+        if armature is not None and armature_has_converted_smash_materials(armature):
+            row.operator("sub.revert_armature_smash_materials", text="Revert to Smash Material", icon="LOOP_BACK")
+            return
+        row.enabled = armature is not None and armature_has_unconverted_smash_materials(armature)
+        row.operator("sub.convert_armature_smash_materials", text="Convert All to Principled BSDF", icon="MATERIAL")
+        if armature is None:
+            layout.label(text="Pick a target or select an armature.", icon="INFO")
 
     def draw_header_preset(self, context):
         from ...core.ui_help import draw_panel_help

@@ -210,19 +210,24 @@ class SUB_MT_custom_ik_presets(bpy.types.Menu):
             self.layout.label(text='No saved presets')
 
 
-def draw(layout, context, obj):
+def draw(layout, context, obj, *, flat=False):
+    """Custom IK chain builder. ``flat`` draws straight into ``layout`` with no
+    box or header, for callers that supply their own collapsible section."""
     settings = context.scene.sub_custom_ik
-    box = layout.box()
-    row = box.row()
-    row.prop(
-        settings,
-        'expanded',
-        text='Custom IK Bones',
-        icon='TRIA_DOWN' if settings.expanded else 'TRIA_RIGHT',
-        emboss=False,
-    )
-    if not settings.expanded:
-        return
+    if flat:
+        box = layout.column()
+    else:
+        box = layout.box()
+        row = box.row()
+        row.prop(
+            settings,
+            'expanded',
+            text='Custom IK Bones',
+            icon='TRIA_DOWN' if settings.expanded else 'TRIA_RIGHT',
+            emboss=False,
+        )
+        if not settings.expanded:
+            return
     box.prop(settings, 'name')
     if obj:
         box.label(text='Select the chain start and end in Pose Mode.')

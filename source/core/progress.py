@@ -13,9 +13,8 @@ kept as well. Progress blocks nest: a bake inside a batch export fills in the
 batch's current item, so there is one badge and one percentage for the whole
 operation.
 
-Blocking operations don't redraw on their own, so the badge forces a redraw of
-the region under the cursor, at most a few times a second and never costing
-more than about a tenth of the running time.
+Blocking operations need a window redraw for the status bar and cursor badge.
+Throttle these redraws based on their cost.
 """
 from __future__ import annotations
 
@@ -72,6 +71,83 @@ def _show_badge() -> bool:
     return getattr(prefs, 'show_progress_badge', True)
 
 
+def finish_steps(steps):
+    """Run a batch to completion for scripts and background Blender."""
+    while True:
+        try:
+            next(steps)
+        except StopIteration as done:
+            return done.value
+
+
+def operation_in_progress():
+    return bool(_stack)
+
+
+class BatchOperator:
+    """Run short slices on Blender's main thread. Only yield outside context overrides."""
+
+    def execute(self, context):
+        steps = self.batch_steps(context)
+        if bpy.app.background or not self.options.is_invoke or context.window is None:
+            return finish_steps(steps) or {'FINISHED'}
+        if _stack:
+            self.report({'WARNING'}, 'Wait for the current operation to finish')
+            return {'CANCELLED'}
+        self._batch_steps = steps
+        self._batch_timer = context.window_manager.event_timer_add(0.015, window=context.window)
+        try:
+            context.window_manager.modal_handler_add(self)
+        except Exception:
+            self.cancel(context)
+            raise
+        return {'RUNNING_MODAL'}
+
+    def modal(self, context, event):
+        if event.type == 'ESC' and event.value == 'PRESS':
+            if _stack:
+                if _stack[0].cancellable:
+                    _stack[0].request_cancel()
+            else:
+                self.cancel(context)
+                return {'CANCELLED'}
+        elif event.type == 'MOUSEMOVE' and _stack:
+            _stack[0].follow_mouse(event)
+        elif event.type == 'TIMER':
+            deadline = time.perf_counter() + 0.035
+            try:
+                while time.perf_counter() < deadline:
+                    checkpoint = next(self._batch_steps)
+                    if checkpoint is SHOW_PROGRESS:
+                        break
+                    # A fractional checkpoint describes the current item only.
+                    if type(checkpoint) is float and _stack:
+                        step = _stack[0]
+                        step.done = int(step.done) + min(0.999, checkpoint)
+                if _stack:
+                    _Root.refresh()
+            except StopIteration as done:
+                self.cancel(context)
+                return done.value or {'FINISHED'}
+            except Exception as error:
+                self.cancel(context)
+                self.report({'ERROR'}, str(error))
+                return {'CANCELLED'}
+        return {'RUNNING_MODAL'}
+
+    def cancel(self, context):
+        if getattr(self, '_batch_timer', None) is not None:
+            try:
+                context.window_manager.event_timer_remove(self._batch_timer)
+            finally:
+                self._batch_timer = None
+                self._batch_steps.close()
+
+
+# Allow the first progress display to paint before expensive setup.
+SHOW_PROGRESS = object()
+
+
 class Progress:
     """One step of work. ``total=None`` means the caller reports fractions.
 
@@ -79,7 +155,9 @@ class Progress:
     that is what shows "Esc to stop" on the badge.
     """
 
-    def __init__(self, context=None, total=None, label='', cancellable=False):
+    def __init__(self, context=None, total=None, label='', cancellable=False, modal=False, cursor_badge=True):
+        self.cursor_badge = cursor_badge
+        self.modal = modal
         self.context = context if context is not None else bpy.context
         self.total = total
         self.done = 0.0
@@ -99,7 +177,7 @@ class Progress:
             self.parent = _stack[-1]
             self.span = self.parent._child_span
         else:
-            _Root.begin(self.context)
+            _Root.begin(self.context, self.cursor_badge)
         _stack.append(self)
         if self.cancellable and self.parent is None:
             escape_pressed()  # clear a press from before the operation started
@@ -131,6 +209,12 @@ class Progress:
     def set_fraction(self, fraction, item=None):
         self.update(float(fraction) * (self.total or 1), item)
 
+    def before_item(self, index, item):
+        """Paint the initial label, then stop only between complete items."""
+        self.update(index, item)
+        yield SHOW_PROGRESS if index == 0 else None
+        return not self.cancel_requested
+
     @property
     def fraction(self) -> float:
         units = self.total or 1
@@ -149,6 +233,12 @@ class Progress:
 
     def request_cancel(self):
         self.root._cancelled = True
+        _Root.refresh(force=True)
+
+    def follow_mouse(self, event):
+        if self.root.modal and _Root.badge:
+            _Root.mouse = (event.mouse_x, event.mouse_y)
+            _Root.refresh()
 
     @property
     def root(self) -> 'Progress':
@@ -236,6 +326,62 @@ def within(start, end):
         step.set_fraction(end)
 
 
+# Global status regions aren't in screen.areas. Remember them on normal draws
+# so a blocking operation can tag its window's bar before its first redraw.
+_status_regions = {}
+_registered = False
+
+
+@bpy.app.handlers.persistent
+def _clear_status_regions(*_args):
+    _status_regions.clear()
+
+
+def register():
+    global _registered
+    if not bpy.app.background and not _registered:
+        bpy.types.STATUSBAR_HT_header.prepend(_draw_status_progress)
+        if _clear_status_regions not in bpy.app.handlers.load_pre:
+            bpy.app.handlers.load_pre.append(_clear_status_regions)
+        _registered = True
+
+
+def unregister():
+    global _registered
+    if not bpy.app.background:
+        try:
+            bpy.types.STATUSBAR_HT_header.remove(_draw_status_progress)
+        except (AttributeError, ValueError, RuntimeError):
+            pass
+        if _clear_status_regions in bpy.app.handlers.load_pre:
+            bpy.app.handlers.load_pre.remove(_clear_status_regions)
+        _clear_status_regions()
+        _registered = False
+
+
+def _draw_status_progress(self, context):
+    if context.window is None:
+        return
+    win_ptr = context.window.as_pointer()
+    _status_regions[win_ptr] = context.region
+    if not _stack or _Root.status_window is None:
+        return
+    try:
+        target_ptr = _Root.status_window.as_pointer()
+    except ReferenceError:
+        _Root.status_window = None
+        return
+    if win_ptr != target_ptr:
+        return
+    step = _stack[0]
+    headline, _ = badge_lines()
+    row = self.layout.row(align=True)
+    row.ui_units_x = 18
+    row.progress(factor=overall_fraction(), type='BAR', text=f'{step.label}   {headline}')
+    if step.cancellable:
+        self.layout.label(text='Stopping…' if step._cancelled else 'Esc to stop')
+
+
 class _Root:
     """Window-manager cursor, draw handlers and throttled redraws for the outermost step."""
 
@@ -246,13 +392,15 @@ class _Root:
     region_pointer = 0
     mouse = None
     badge = False
+    status_window = None
 
     @classmethod
-    def begin(cls, context):
+    def begin(cls, context, cursor_badge=True):
         cls.context = context
         cls.last_redraw = 0.0
         cls.redraw_cost = 0.0
-        cls.badge = _show_badge()
+        cls.badge = cursor_badge and _show_badge()
+        cls.status_window = getattr(context, 'window', None) if not bpy.app.background else None
         try:
             context.window_manager.progress_begin(0, 100)
         except Exception:
@@ -263,6 +411,9 @@ class _Root:
     @classmethod
     def end(cls):
         context = cls.context
+        if cls.status_window is not None:
+            cls.redraw_status()
+            cls.status_window = None
         cls.context = None
         if cls.badge:
             _remove_draw_handlers()
@@ -273,6 +424,20 @@ class _Root:
             pass
 
     @classmethod
+    def redraw_status(cls):
+        try:
+            key = cls.status_window.as_pointer()
+        except ReferenceError:
+            cls.status_window = None
+            return
+        region = _status_regions.get(key)
+        if region is not None:
+            try:
+                region.tag_redraw()
+            except ReferenceError:
+                _status_regions.pop(key, None)
+
+    @classmethod
     def refresh(cls, force=False):
         context = cls.context
         if context is None:
@@ -281,11 +446,27 @@ class _Root:
             context.window_manager.progress_update(overall_fraction() * 100.0)
         except Exception:
             pass
-        if not cls.badge:
+        if cls.status_window is not None:
+            cls.redraw_status()
+        if not cls.badge and cls.status_window is None:
             return
         now = clock()
         wait = max(MIN_REDRAW_INTERVAL, cls.redraw_cost / MAX_REDRAW_SHARE)
         if not force and now - cls.last_redraw < wait:
+            return
+        if _stack and _stack[0].modal:
+            # The event loop will draw normally between timer ticks.
+            if not cls.badge:
+                return
+            if force:
+                _locate_cursor(context)
+            _, region, _ = _cursor_region(context)
+            if region is not None:
+                if region.as_pointer() != cls.region_pointer:
+                    _redraw_all(context)
+                cls.region_pointer = region.as_pointer()
+                region.tag_redraw()
+            cls.last_redraw = now
             return
         _locate_cursor(context)
         started = clock()
@@ -363,20 +544,22 @@ def _redraw_cursor_region(context):
                 # Wipe the badge left behind in the region the cursor moved away from.
                 for other in area.regions:
                     other.tag_redraw()
-                bpy.ops.wm.redraw_timer(type='DRAW_WIN_SWAP', iterations=1)
-            else:
-                bpy.ops.wm.redraw_timer(type='DRAW_SWAP', iterations=1)
+            # DRAW_SWAP only draws the editor, leaving the global status bar frozen.
+            bpy.ops.wm.redraw_timer(type='DRAW_WIN_SWAP', iterations=1)
     except Exception:
         pass
 
 
 def _redraw_all(context):
-    window = getattr(context, 'window', None)
-    screen = getattr(window, 'screen', None) if window is not None else None
-    if screen is None:
-        return
-    for area in screen.areas:
-        area.tag_redraw()
+    try:
+        window = getattr(context, 'window', None)
+        screen = getattr(window, 'screen', None) if window is not None else None
+        if screen is None:
+            return
+        for area in screen.areas:
+            area.tag_redraw()
+    except ReferenceError:
+        pass
 
 
 # -- drawing ------------------------------------------------------------------

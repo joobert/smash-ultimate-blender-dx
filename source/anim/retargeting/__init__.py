@@ -528,7 +528,7 @@ class ULTIMATE_OT_map_bones_by_proximity(bpy.types.Operator):
         self.report(
             {'INFO'},
             f"Mapped {mapped_count} preset bones and {custom_count} custom bones from '{reference.name}'. "
-            "Check the matches, then click Mapping Looks Right",
+            "Check the matches, then click Continue to Step 4",
         )
         return {'FINISHED'}
 
@@ -537,19 +537,41 @@ def unverified(*armatures):
     return [ob for ob in armatures if ob is not None and ob.data.sub_retarget_mapping_unverified]
 
 
+def _mapping_key(driver, receiver):
+    """Identify the reviewed slots, including replacements that keep the same count."""
+    def slots(ob):
+        data = ob.data
+        names = tuple(getattr(group, slot) for section, _ in mapping_ui.SECTION_LABELS
+                      if section != 'custom' for group, slot in mapping_ui.section_slots(data, section))
+        return ob.name, names, data.expykit_retarget.custom.get_bones()
+    return repr((slots(driver), slots(receiver)))
+
+
+def _mapping_confirmed(scene, driver, receiver):
+    if unverified(driver, receiver):
+        return False
+    if is_bound(scene, driver, receiver) or is_baked(scene, driver, receiver):
+        return True
+    return scene.sub_retarget_reviewed_mapping == _mapping_key(driver, receiver)
+
+
 class SUB_OT_retarget_verify_mapping(bpy.types.Operator):
     bl_idname = "sub.retarget_verify_mapping"
-    bl_label = "Mapping Looks Right"
-    bl_description = "Confirm the automatic bone matches were checked and are correct"
+    bl_label = "Continue to Step 4"
+    bl_description = "Confirm the current mappings and open Bind without binding the armatures"
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
     def poll(cls, context):
-        return bool(unverified(mapping_ui.animation_from(context.scene), mapping_ui.apply_to(context)))
+        driver, receiver = mapping_ui.animation_from(context.scene), mapping_ui.apply_to(context)
+        return all(ob and ob.data.expykit_retarget.has_settings() for ob in (driver, receiver))
 
     def execute(self, context):
-        for ob in unverified(mapping_ui.animation_from(context.scene), mapping_ui.apply_to(context)):
+        driver, receiver = mapping_ui.animation_from(context.scene), mapping_ui.apply_to(context)
+        for ob in unverified(driver, receiver):
             ob.data.sub_retarget_mapping_unverified = False
+        context.scene.sub_retarget_reviewed_mapping = _mapping_key(driver, receiver)
+        guided.tag_retargeting_redraw()
         return {'FINISHED'}
 
 
@@ -563,9 +585,6 @@ def draw_verify_mapping(layout, context):
     for line in ("Open each section and check every", "slot has the right bone before", "calling this step complete."):
         col.label(text=line, icon='BLANK1')
     col.label(text="Unchecked: " + ", ".join(ob.name for ob in obs), icon='BLANK1')
-    row = box.row()
-    row.scale_y = 1.2
-    row.operator(SUB_OT_retarget_verify_mapping.bl_idname, icon='CHECKMARK')
 
 
 # We'll create a REPLACEMENT operator instead of patching
@@ -1151,7 +1170,10 @@ class ULTIMATE_OT_bind_armatures(bpy.types.Operator):
         if mapping_ui.ensure_pose_position(driver):
             self.report({'INFO'}, f"Switched {driver.name} to Pose Position; binding doesn't work in Rest Position")
         # Bind straight from the panel's settings instead of asking for them in a popup.
-        return bpy.ops.armature.expykit_constrain_to_armature('EXEC_DEFAULT', force_dialog=False, from_scene=True)
+        result = bpy.ops.armature.expykit_constrain_to_armature('EXEC_DEFAULT', force_dialog=False, from_scene=True)
+        if 'FINISHED' in result:
+            scene.sub_retarget_reviewed_mapping = _mapping_key(driver, mapping_ui.apply_to(context))
+        return result
 
     def invoke(self, context, event):
         return self._bind(context)
@@ -1302,7 +1324,7 @@ def retarget_step_states(context, driver, receiver, aligned=None):
     roles_assigned = picked and scene.sub_retarget_apply_to == receiver
     mapped = sum(1 for ob in (driver, receiver) if ob is not None and ob.data.expykit_retarget.has_settings())
     to_verify = bool(picked and unverified(driver, receiver))
-    map_done = picked and mapped == 2 and not to_verify
+    map_done = picked and mapped == 2 and _mapping_confirmed(scene, driver, receiver)
     bound, baked = is_bound(scene, driver, receiver), is_baked(scene, driver, receiver)
 
     if not picked:
@@ -1344,9 +1366,9 @@ def next_step(context, driver, receiver, aligned=None):
         if not ob.data.expykit_retarget.has_settings():
             return ("Map the bones", f"{ob.name}: no bones mapped.",
                     ('sub.retarget_edit_armature', f"Edit {ob.name}", 'BONE_DATA', {'role': role}))
-    if unverified(driver, receiver):
-        return ("Verify the bone matches", "Check every slot in step 3.",
-                (SUB_OT_retarget_verify_mapping.bl_idname, "Mapping Looks Right", 'CHECKMARK', {}))
+    if not _mapping_confirmed(scene, driver, receiver):
+        return ("Review the bone matches", "Finish mapping both rigs in step 3.",
+                (SUB_OT_retarget_verify_mapping.bl_idname, "Continue to Step 4", 'FORWARD', {}))
     if is_baked(scene, driver, receiver):
         return "Done", f"Baked onto {receiver.name}.", None
     if not is_bound(scene, driver, receiver):
@@ -1517,6 +1539,10 @@ class SUB_PT_retargeting_main(Panel):
                 draw_verify_mapping(body, context)
                 draw_mapping_controls(body, context)
                 draw_bone_mapping_sections(body, context)
+                if states['map'][0] == 'current':
+                    row = body.row()
+                    row.scale_y = 1.2
+                    row.operator(SUB_OT_retarget_verify_mapping.bl_idname, icon='FORWARD')
             elif step == 'bind':
                 draw_bind_controls(body, context)
             elif step == 'check':
@@ -1695,7 +1721,7 @@ class ULTIMATE_OT_bake_actions(bpy.types.Operator):
 
     keep_ik_bones: bpy.props.BoolProperty(
         name="Keep IK Bones",
-        description="Include IK control bones in the bake and preserve their keyframes (FootIK, KneeIK, HandIK, etc.)",
+        description="Bake the IK controls and keep their solver, drivers and output constraints active",
         default=True,
     )
     
@@ -1717,7 +1743,25 @@ class ULTIMATE_OT_bake_actions(bpy.types.Operator):
         ob = context.object
         return bool(ob and ob.type == 'ARMATURE')
     
+    def _select_bake_target(self, context):
+        from ...core.progress import operation_in_progress
+        if operation_in_progress():
+            self.report({'WARNING'}, 'Wait for the current operation to finish')
+            return False
+        receiver, driver = guided.bound_pair(context.scene)
+        if not (context.scene.expykit_bind_is_active and receiver and driver and context.object in (receiver, driver)):
+            driver = context.object
+            receiver = operators.find_retarget_source_armature(driver)
+        if receiver and (context.object != receiver or len(context.selected_objects) != 1):
+            guided.select_only_constrained(context, receiver, driver)
+            if context.object != receiver:
+                self.report({'ERROR'}, "Could not select the Apply To armature")
+                return False
+        return True
+
     def invoke(self, context, event):
+        if not self._select_bake_target(context):
+            return {'CANCELLED'}
         if context.mode != 'POSE':
             try:
                 bpy.ops.object.mode_set(mode='POSE')
@@ -1748,7 +1792,7 @@ class ULTIMATE_OT_bake_actions(bpy.types.Operator):
             if len(context.selected_objects) > 1:
                 column.label(text="No need to select two Armatures anymore", icon='ERROR')
             
-            column.label(text="Mouse cursor fills as a clock while baking")
+            column.label(text="Progress follows the cursor. Esc stops the bake.")
             
             row = column.split(factor=0.30, align=True)
             row.label(text="")
@@ -1793,6 +1837,10 @@ class ULTIMATE_OT_bake_actions(bpy.types.Operator):
 
             row = column.split(factor=0.30, align=True)
             row.label(text="")
+            row.prop(self, "keep_ik_bones")
+
+            row = column.split(factor=0.30, align=True)
+            row.label(text="")
             row.prop(self, "skip_unkeyed_bones")
     
     def _get_trg_ob(self, ob):
@@ -1816,12 +1864,54 @@ class ULTIMATE_OT_bake_actions(bpy.types.Operator):
         return None
     
     def execute(self, context):
-        if self.bake_mode == 'VISIBLE':
-            return self._execute_bake_visible(context)
-        else:
-            return self._execute_bake_constrained(context)
-    
-    def _execute_bake_visible(self, context):
+        from .fast_bake import run_bake_steps
+        if not self._select_bake_target(context):
+            return {'CANCELLED'}
+        interactive = self.options.is_invoke and not bpy.app.background and context.window is not None
+        steps = (self._execute_bake_visible(context, interactive) if self.bake_mode == 'VISIBLE'
+                 else self._execute_bake_constrained(context, interactive))
+        if not interactive:
+            return run_bake_steps(steps)
+
+        self._steps = steps
+        self._badge = None
+        self._timer = context.window_manager.event_timer_add(0.02, window=context.window)
+        try:
+            context.window_manager.modal_handler_add(self)
+        except Exception:
+            self.cancel(context)
+            raise
+        return {'RUNNING_MODAL'}
+
+    def modal(self, context, event):
+        if event.type == 'ESC' and event.value == 'PRESS':
+            if self._badge is None:
+                self.cancel(context)
+                return {'CANCELLED'}
+            self._badge.request_cancel()
+        if event.type == 'MOUSEMOVE' and self._badge is not None:
+            self._badge.follow_mouse(event)
+        if event.type == 'TIMER':
+            try:
+                self._badge = next(self._steps)
+            except StopIteration as done:
+                self.cancel(context)
+                return done.value or {'FINISHED'}
+            except Exception as error:
+                self.cancel(context)
+                self.report({'ERROR'}, f"Bake failed: {error}")
+                return {'CANCELLED'}
+        return {'RUNNING_MODAL'}
+
+    def cancel(self, context):
+        if getattr(self, '_timer', None) is not None:
+            try:
+                context.window_manager.event_timer_remove(self._timer)
+            finally:
+                self._timer = None
+                self._steps.close()
+
+    def _execute_bake_visible(self, context, interactive):
         """Bake using visual keying - bulk bakes all actions like the constrained mode"""
         from ..fcurve_compat import collect_actions_for_bake
         from ....dependencies.expy_kit.operators import resolve_bake_armature_pair
@@ -1862,17 +1952,23 @@ class ULTIMATE_OT_bake_actions(bpy.types.Operator):
                     bones_with_constraints.append(pb.name)
         
         try:
-            from .fast_bake import bake_visible_actions
-            baked_count = bake_visible_actions(
+            from .fast_bake import bake_visual_steps
+            pairs = yield from bake_visual_steps(
                 context,
                 action_armature,
                 bake_armature,
                 actions_to_bake,
                 fake_user_new=self.fake_user_new,
                 clear_users_old=self.clear_users_old,
+                log_label='Bake Visible',
                 keep_ik_bones=self.keep_ik_bones,
+                interactive=interactive,
                 skip_unkeyed=self.skip_unkeyed_bones,
             )
+            baked_count = len(pairs)
+            if baked_count < total_actions:
+                self.report({'WARNING'}, f"Bake cancelled. Kept {baked_count}/{total_actions} actions")
+                return {'CANCELLED'}
             
             # Clear constraints after all baking is done
             if self.clear_constraints_after:
@@ -1881,6 +1977,7 @@ class ULTIMATE_OT_bake_actions(bpy.types.Operator):
                     bake_armature,
                     bones_with_constraints,
                     action_armature=action_armature,
+                    keep_ik_bones=self.keep_ik_bones,
                 )
             
             self.report({'INFO'}, f"Bake Visible completed - {baked_count}/{total_actions} actions baked")
@@ -1896,29 +1993,8 @@ class ULTIMATE_OT_bake_actions(bpy.types.Operator):
         
         return {'FINISHED'}
     
-    def _execute_bake_constrained(self, context):
-        """Use the shared evaluated-preview baker through Expy Kit."""
-        bake_kwargs = dict(
-            clear_users_old=self.clear_users_old,
-            fake_user_new=self.fake_user_new,
-            exclude_deform=self.exclude_deform,
-            copy_visibility_fcurves=self.copy_visibility_fcurves,
-            keep_ik_bones=self.keep_ik_bones,
-            skip_unkeyed_bones=self.skip_unkeyed_bones,
-        )
-        try:
-            result = bpy.ops.armature.expykit_bake_constrained_actions(
-                'EXEC_DEFAULT',
-                **bake_kwargs,
-            )
-        except TypeError:
-            # Older bundled expy_kit builds may not expose keep_ik_bones yet.
-            bake_kwargs.pop('keep_ik_bones', None)
-            bake_kwargs.pop('skip_unkeyed_bones', None)
-            result = bpy.ops.armature.expykit_bake_constrained_actions(
-                'EXEC_DEFAULT',
-                **bake_kwargs,
-            )
+    def _execute_bake_constrained(self, context, interactive):
+        result = yield from operators.BakeConstrainedActions.bake_steps(self, context, interactive)
         if 'CANCELLED' in result:
             return {'CANCELLED'}
         ob = context.object
@@ -2003,6 +2079,7 @@ def register():
         bpy.utils.register_class(ULTIMATE_OT_map_bones_by_proximity)
         bpy.utils.register_class(mapping_ui.SUB_OT_retarget_edit_armature)
         bpy.utils.register_class(mapping_ui.SUB_OT_retarget_set_role)
+        bpy.utils.register_class(mapping_ui.SUB_OT_retarget_populate_finger)
         bpy.utils.register_class(SUB_OT_retarget_verify_mapping)
         bpy.utils.register_class(pose_match.SUB_OT_retarget_match_rest_pose)
         bpy.utils.register_class(pose_match.SUB_OT_retarget_confirm_pose_mapping)
@@ -2356,6 +2433,7 @@ def register():
 
     if not hasattr(bpy.types.Scene, 'sub_retarget_pair_defaults'):
         bpy.types.Scene.sub_retarget_pair_defaults = bpy.props.StringProperty(options={'HIDDEN'})
+    bpy.types.Scene.sub_retarget_reviewed_mapping = bpy.props.StringProperty(options={'HIDDEN'})
     bpy.types.Armature.sub_retarget_mapping_unverified = bpy.props.BoolProperty(
         name="Mapping Unverified", description="Bones were mapped automatically and not checked yet",
         default=False, options={'HIDDEN'})
@@ -2421,6 +2499,7 @@ def unregister():
         unregister_class(ULTIMATE_MT_retarget_presets)
         unregister_class(ULTIMATE_OT_map_bones_by_proximity)
         unregister_class(SUB_OT_retarget_verify_mapping)
+        unregister_class(mapping_ui.SUB_OT_retarget_populate_finger)
         unregister_class(mapping_ui.SUB_OT_retarget_set_role)
         unregister_class(mapping_ui.SUB_OT_retarget_edit_armature)
         unregister_class(pose_match.SUB_OT_retarget_confirm_pose_mapping)
@@ -2480,6 +2559,7 @@ def unregister():
         'expykit_map_radius',
         'sub_retarget_apply_to',
         'sub_retarget_pair_defaults',
+        'sub_retarget_reviewed_mapping',
         'sub_retarget_aligned_pair',
         'expykit_guided_phase',
         'expykit_guided_explain',
