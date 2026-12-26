@@ -1,6 +1,6 @@
 [package]
 name = "ssbh_blender_preview"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "ssbh_wgpu offscreen renderer for Smash Ultimate Blender Deluxe"
 
@@ -14,16 +14,17 @@ lto = "thin"
 codegen-units = 1
 
 [dependencies]
-# Clone or junction ScanMountGoat/ssbh_wgpu (or your SSBH Editor vendor copy)
-# into native/vendor/ssbh_wgpu. See native/README.md.
+# Copied from SSBH Studio's vendor folder at the commit in native/ssbh_studio.rev,
+# then extended by patch_vendor.py. See native/README.md.
 ssbh_wgpu = { path = "../vendor/ssbh_wgpu/ssbh_wgpu" }
 # Validates stage cube maps / LUTs up front; ssbh_wgpu ignores bad ones silently.
 nutexb_wgpu = { path = "../vendor/ssbh_wgpu/nutexb_wgpu" }
-ssbh_data = "0.19.0"
-wgpu = "29.0.1"
-glam = "0.28.0"
+# These must match the versions the vendored renderer uses.
+ssbh_data = { git = "https://github.com/ultimate-research/ssbh_lib", rev = "142889a" }
+wgpu = "30.0.1"
+glam = "0.34.3"
 futures = "0.3"
-# Same GIF encoder SSBH Editor uses (GifEncoder speed 10, infinite loop).
+# Same GIF encoder SSBH Studio uses (GifEncoder speed 10, infinite loop).
 image = "0.25.1"
 
 [target.'cfg(windows)'.dependencies]

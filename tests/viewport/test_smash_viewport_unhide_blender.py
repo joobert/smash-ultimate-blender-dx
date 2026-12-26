@@ -22,7 +22,6 @@ with patch.object(viewport, '_lib', SimpleNamespace(ssbh_preview_set_model_visib
      patch.object(viewport, '_primary_smash_armature', return_value=arm), \
      patch.object(viewport, '_preview_space', return_value=None), \
      patch.object(viewport, '_viewport_enabled', return_value=True), \
-     patch.object(viewport, '_gpu_pose_armature_ptrs', return_value={arm.as_pointer()}), \
      patch.object(viewport, '_is_smash_deform_mesh', side_effect=lambda obj, *args: obj == mesh), \
      patch.object(viewport, '_vis_cache', {}), \
      patch.object(viewport, '_frame_memo', None), \

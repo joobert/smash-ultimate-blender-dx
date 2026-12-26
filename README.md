@@ -29,7 +29,7 @@ If you only want basic vanilla model and animation import/export, [ssbucarlos/sm
 
 ## Smash Viewport
 
-A custom render engine that draws Smash Ultimate shaders right inside Blender using the same `ssbh_wgpu` renderer as SSBH Editor.
+A custom render engine that draws Smash Ultimate shaders right inside Blender using the `ssbh_wgpu` renderer from SSBH Studio, which runs shaders converted from the game's own.
 
 ![Mario idle in Smash Viewport](docs/readme/smash-viewport.png)
 

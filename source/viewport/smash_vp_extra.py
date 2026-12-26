@@ -66,7 +66,14 @@ def prefix_smash_folder(src_folder, arm_name):
     src = Path(src_folder)
     dest = extra_temp_dir() / f"{safe_token(arm_name, 40)}_numshb"
     stamp = dest / ".src"
-    want = str(src.resolve()) if src.exists() else str(src)
+    # Sizes and times too, so a re-exported model replaces the old copy.
+    lines = [str(src.resolve()) if src.exists() else str(src)]
+    if src.is_dir():
+        for item in sorted(src.iterdir()):
+            if item.is_file():
+                info = item.stat()
+                lines.append(f"{item.name}|{info.st_size}|{info.st_mtime_ns}")
+    want = "\n".join(lines)
     if dest.is_dir() and stamp.is_file():
         try:
             if stamp.read_text(encoding="utf-8") == want:

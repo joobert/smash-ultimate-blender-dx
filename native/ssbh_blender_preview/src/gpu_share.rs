@@ -49,7 +49,6 @@ const GL_BLEND: u32 = 0x0BE2;
 const GL_DEPTH_TEST: u32 = 0x0B71;
 const GL_FALSE: u8 = 0;
 const GL_RGBA8: u32 = 0x8058;
-const GL_SRGB8_ALPHA8: u32 = 0x8C43;
 const GL_HANDLE_TYPE_D3D12_RESOURCE_EXT: u32 = 0x958A;
 const GL_HANDLE_TYPE_D3D11_IMAGE_EXT: u32 = 0x958B;
 const WGL_ACCESS_READ_ONLY_NV: u32 = 0x0000;
@@ -92,7 +91,6 @@ struct GlFns {
     get_uniform_location: unsafe extern "system" fn(u32, *const i8) -> i32,
     uniform1i: unsafe extern "system" fn(i32, i32),
     uniform1f: unsafe extern "system" fn(i32, f32),
-    uniform3f: unsafe extern "system" fn(i32, f32, f32, f32),
     draw_arrays: unsafe extern "system" fn(u32, i32, i32),
     viewport: unsafe extern "system" fn(i32, i32, i32, i32),
     scissor: unsafe extern "system" fn(i32, i32, i32, i32),
@@ -100,7 +98,6 @@ struct GlFns {
     disable: unsafe extern "system" fn(u32),
     enable: unsafe extern "system" fn(u32),
     is_enabled: unsafe extern "system" fn(u32) -> u8,
-    blend_func: unsafe extern "system" fn(u32, u32),
     blend_func_separate: unsafe extern "system" fn(u32, u32, u32, u32),
     depth_func: unsafe extern "system" fn(u32),
     active_texture: unsafe extern "system" fn(u32),
@@ -148,8 +145,7 @@ struct GlBlit {
     delete_mem: Option<GlDeleteMemoryObjectsExt>,
     tex_loc: i32,
     depth_loc: i32,
-    cover_loc: i32,
-    clear_loc: i32,
+    depth_pass_loc: i32,
 }
 
 pub struct GpuShare {
@@ -443,7 +439,11 @@ impl GpuShare {
             1,
             1,
         );
-        let wgpu_texture = device.create_texture_from_hal::<Dx12>(hal_tex, &wgpu_desc);
+        let wgpu_texture = device.create_texture_from_hal::<Dx12>(
+            hal_tex,
+            &wgpu_desc,
+            wgpu::TextureUses::UNINITIALIZED,
+        );
         Ok((d3d11_tex, d3d11_tex_gl, nt_handle, alloc_size, wgpu_texture))
     }
 
@@ -547,8 +547,6 @@ impl GpuShare {
         dest_w: u32,
         dest_h: u32,
         wait_and_copy: bool,
-        cover_grid: bool,
-        clear_rgb: [f32; 3],
     ) -> Result<(), String> {
         self.ensure_gl()?;
         if wait_and_copy {
@@ -562,7 +560,7 @@ impl GpuShare {
                 self.copy_shared_to_gl();
             }
         }
-        unsafe { self.present_gl_inner(dest_w, dest_h, cover_grid, clear_rgb) }
+        unsafe { self.present_gl_inner(dest_w, dest_h) }
     }
 
     pub fn ensure_gl(&mut self) -> Result<(), String> {
@@ -641,8 +639,6 @@ impl GpuShare {
         &mut self,
         dest_w: u32,
         dest_h: u32,
-        cover_grid: bool,
-        clear_rgb: [f32; 3],
     ) -> Result<(), String> {
         let gl = self
             .gl
@@ -660,12 +656,12 @@ impl GpuShare {
                 return Err("wglDXLockObjectsNV failed".into());
             }
             restore_gl_target(gl.fns, &saved);
-            let result = draw_textured_quad(gl, saved.viewport, cover_grid, clear_rgb);
+            let result = draw_textured_quad(gl, saved.viewport);
             let _ = unlock(gl.dx_device, 1, &mut handle);
             restore_gl_target(gl.fns, &saved);
             result
         } else {
-            let result = draw_textured_quad(gl, saved.viewport, cover_grid, clear_rgb);
+            let result = draw_textured_quad(gl, saved.viewport);
             restore_gl_target(gl.fns, &saved);
             result
         }
@@ -789,7 +785,6 @@ unsafe fn import_ext_memory(
         GL_HANDLE_TYPE_D3D11_IMAGE_EXT,
         GL_HANDLE_TYPE_D3D12_RESOURCE_EXT,
     ];
-    let internals = [GL_RGBA8, GL_SRGB8_ALPHA8];
     for handle_type in handle_types {
         let mut dup = HANDLE::default();
         if DuplicateHandle(
@@ -819,22 +814,20 @@ unsafe fn import_ext_memory(
             }
             continue;
         }
-        for internal in internals {
-            (fns.bind_texture)(GL_TEXTURE_2D, gl_tex);
-            let _ = (fns.get_error)();
-            storage(
-                GL_TEXTURE_2D,
-                1,
-                internal,
-                width as i32,
-                height as i32,
-                mem,
-                0,
-            );
-            if (fns.get_error)() == 0 {
-                (fns.bind_texture)(GL_TEXTURE_2D, 0);
-                return Ok(mem);
-            }
+        (fns.bind_texture)(GL_TEXTURE_2D, gl_tex);
+        let _ = (fns.get_error)();
+        storage(
+            GL_TEXTURE_2D,
+            1,
+            GL_RGBA8,
+            width as i32,
+            height as i32,
+            mem,
+            0,
+        );
+        if (fns.get_error)() == 0 {
+            (fns.bind_texture)(GL_TEXTURE_2D, 0);
+            return Ok(mem);
         }
         if let Ok(delete) = load_fn::<GlDeleteMemoryObjectsExt>("glDeleteMemoryObjectsEXT") {
             delete(1, &mem);
@@ -867,7 +860,6 @@ unsafe fn load_gl_fns() -> Result<GlFns, String> {
         get_uniform_location: load_fn("glGetUniformLocation")?,
         uniform1i: load_fn("glUniform1i")?,
         uniform1f: load_fn("glUniform1f")?,
-        uniform3f: load_fn("glUniform3f")?,
         draw_arrays: load_fn("glDrawArrays")?,
         viewport: load_fn("glViewport")?,
         scissor: load_fn("glScissor")?,
@@ -875,7 +867,6 @@ unsafe fn load_gl_fns() -> Result<GlFns, String> {
         disable: load_fn("glDisable")?,
         enable: load_fn("glEnable")?,
         is_enabled: load_fn("glIsEnabled")?,
-        blend_func: load_fn("glBlendFunc")?,
         blend_func_separate: load_fn("glBlendFuncSeparate")?,
         depth_func: load_fn("glDepthFunc")?,
         active_texture: load_fn("glActiveTexture")?,
@@ -912,12 +903,10 @@ unsafe fn finish_gl_blit(
     (fns.tex_parameteri)(tex_target, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     let tex_name = CString::new("u_tex").unwrap();
     let depth_name = CString::new("u_depth").unwrap();
-    let cover_name = CString::new("u_cover").unwrap();
-    let clear_name = CString::new("u_clear").unwrap();
+    let depth_pass_name = CString::new("u_depth_pass").unwrap();
     let tex_loc = (fns.get_uniform_location)(program, tex_name.as_ptr());
     let depth_loc = (fns.get_uniform_location)(program, depth_name.as_ptr());
-    let cover_loc = (fns.get_uniform_location)(program, cover_name.as_ptr());
-    let clear_loc = (fns.get_uniform_location)(program, clear_name.as_ptr());
+    let depth_pass_loc = (fns.get_uniform_location)(program, depth_pass_name.as_ptr());
     let (wgl_lock, wgl_unlock, wgl_register, wgl_unreg, wgl_close) = if uses_wgl {
         (
             Some(load_fn("wglDXLockObjectsNV")?),
@@ -955,8 +944,7 @@ unsafe fn finish_gl_blit(
         delete_mem,
         tex_loc,
         depth_loc,
-        cover_loc,
-        clear_loc,
+        depth_pass_loc,
     })
 }
 
@@ -990,23 +978,23 @@ unsafe fn compile_shader(fns: &GlFns, kind: u32, src: &[u8]) -> Result<u32, Stri
 }
 
 fn fragment_src(rect: bool) -> Vec<u8> {
-    // Empty Smash clear stays discarded so Blender's backdrop remains.
-    // Material/texture alpha is kept. Visible pixels write near depth so
-    // the floor cannot draw through the body.
+    // The texture holds premultiplied color as sRGB bytes. The color pass blends it,
+    // so edges stay smooth and glow shows over Blender's backdrop. The depth pass
+    // marks solid pixels as near, so the floor cannot draw through the body.
     let body = "void main(){\n\
 vec4 t=texture(u_tex,UV);\n\
-if(t.a<0.001) discard;\n\
-vec3 rgb=t.rgb/max(t.a,0.001);\n\
-o_color=vec4(rgb,1.0);\n\
+if(u_depth_pass>0.5 && t.a<0.5) discard;\n\
+vec3 lin=mix(t.rgb/12.92,pow((t.rgb+0.055)/1.055,vec3(2.4)),step(vec3(0.04045),t.rgb));\n\
+o_color=vec4(lin,t.a);\n\
 gl_FragDepth=u_depth;\n\
 }\n";
     let mut src = if rect {
         format!(
-            "#version 330\nuniform sampler2DRect u_tex;\nuniform float u_depth;\nuniform float u_cover;\nuniform vec3 u_clear;\nin vec2 v_uv;\nout vec4 o_color;\n#define UV (v_uv*vec2(textureSize(u_tex)))\n{body}"
+            "#version 330\nuniform sampler2DRect u_tex;\nuniform float u_depth;\nuniform float u_depth_pass;\nin vec2 v_uv;\nout vec4 o_color;\n#define UV (v_uv*vec2(textureSize(u_tex)))\n{body}"
         )
     } else {
         format!(
-            "#version 330\nuniform sampler2D u_tex;\nuniform float u_depth;\nuniform float u_cover;\nuniform vec3 u_clear;\nin vec2 v_uv;\nout vec4 o_color;\n#define UV v_uv\n{body}"
+            "#version 330\nuniform sampler2D u_tex;\nuniform float u_depth;\nuniform float u_depth_pass;\nin vec2 v_uv;\nout vec4 o_color;\n#define UV v_uv\n{body}"
         )
     };
     src.push('\0');
@@ -1120,8 +1108,6 @@ struct GlTarget {
 unsafe fn draw_textured_quad(
     blit: &GlBlit,
     viewport: [i32; 4],
-    cover_grid: bool,
-    clear_rgb: [f32; 3],
 ) -> Result<(), String> {
     let fns = blit.fns;
     const GL_CURRENT_PROGRAM: u32 = 0x8B8D;
@@ -1142,7 +1128,7 @@ unsafe fn draw_textured_quad(
     const GL_SCISSOR_TEST: u32 = 0x0C11;
     const GL_ALWAYS: u32 = 0x0207;
     const GL_ONE: u32 = 1;
-    const GL_ZERO: u32 = 0;
+    const GL_ONE_MINUS_SRC_ALPHA: u32 = 0x0303;
     const GL_SAMPLE_ALPHA_TO_COVERAGE: u32 = 0x809E;
     const GL_FRAMEBUFFER_SRGB: u32 = 0x8DB9;
 
@@ -1191,12 +1177,16 @@ unsafe fn draw_textured_quad(
     (fns.color_mask)(1, 1, 1, 1);
     (fns.disable)(GL_FRAMEBUFFER_SRGB);
     (fns.enable)(GL_BLEND);
-    (fns.blend_func)(GL_ONE, GL_ZERO);
-    (fns.blend_func_separate)(GL_ONE, GL_ZERO, GL_ONE, GL_ZERO);
+    (fns.blend_func_separate)(
+        GL_ONE,
+        GL_ONE_MINUS_SRC_ALPHA,
+        GL_ONE,
+        GL_ONE_MINUS_SRC_ALPHA,
+    );
     (fns.disable)(GL_SAMPLE_ALPHA_TO_COVERAGE);
     (fns.enable)(GL_DEPTH_TEST);
     (fns.depth_func)(GL_ALWAYS);
-    (fns.depth_mask)(1);
+    (fns.depth_mask)(0);
     (fns.use_program)(blit.program);
     (fns.active_texture)(GL_TEXTURE0);
     (fns.bind_texture)(blit.tex_target, blit.gl_tex);
@@ -1206,18 +1196,12 @@ unsafe fn draw_textured_quad(
     if blit.depth_loc >= 0 {
         (fns.uniform1f)(blit.depth_loc, near_depth);
     }
-    if blit.cover_loc >= 0 {
-        (fns.uniform1f)(blit.cover_loc, if cover_grid { 1.0 } else { 0.0 });
-    }
-    if blit.clear_loc >= 0 {
-        (fns.uniform3f)(
-            blit.clear_loc,
-            clear_rgb[0],
-            clear_rgb[1],
-            clear_rgb[2],
-        );
-    }
     (fns.bind_vertex_array)(blit.vao);
+    (fns.uniform1f)(blit.depth_pass_loc, 0.0);
+    (fns.draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
+    (fns.uniform1f)(blit.depth_pass_loc, 1.0);
+    (fns.color_mask)(0, 0, 0, 0);
+    (fns.depth_mask)(1);
     (fns.draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
 
     (fns.bind_vertex_array)(prev_vao as u32);

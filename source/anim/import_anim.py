@@ -1895,9 +1895,11 @@ def _import_model_anim(context: bpy.types.Context, filepath: str,
     except OSError:
         source_path = filepath
     sap_action["sub_anim_source_path"] = source_path
+    sap_action["sub_anim_start_frame"] = first_blender_frame
     ensure_action_slot(sap_action, arma.data)
     if bone_action is not None:
         bone_action["sub_anim_source_path"] = source_path
+        bone_action["sub_anim_start_frame"] = first_blender_frame
         ensure_action_slot(bone_action, arma)
         assign_action(arma.animation_data, bone_action)
 

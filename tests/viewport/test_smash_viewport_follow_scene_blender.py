@@ -1,4 +1,4 @@
-"""Render saves keep using the scene's own colors with Smash Viewport enabled."""
+"""Smash Viewport shows Standard colors, and render saves get the scene's own colors back after it."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -48,16 +48,18 @@ with TemporaryDirectory() as folder, \
     scene.sub_scene_properties.smash_viewport = True
     assert scene.render.engine == viewport.ENGINE_ID
     viewport._on_engine_changed()
-    assert settings() == expected_settings
-    assert save_pixels(folder / 'while-enabled.png') == before
+    # Only the view transform and look change; exposure, gamma and the save mode are the user's.
+    assert settings() == ('Standard', 'None', *expected_settings[2:])
+    standard = save_pixels(folder / 'while-enabled.png')
 
     view.exposure = -1
-    edited_settings = settings()
+    edited_settings = (*expected_settings[:2], *settings()[2:])
     changed = save_pixels(folder / 'with-edited-exposure.png')
-    assert max(abs(a - b) for a, b in zip(before, changed)) > .05
+    assert max(abs(a - b) for a, b in zip(standard, changed)) > .05
     scene.sub_scene_properties.smash_viewport = False
     viewport._on_engine_changed()
     assert scene.render.engine == previous_engine
     assert settings() == edited_settings
-    assert save_pixels(folder / 'after-disabling.png') == changed
+    view.exposure = expected_settings[2]
+    assert save_pixels(folder / 'after-disabling.png') == before
 print('FOLLOW SCENE RENDER SAVE COLORS SURVIVE VIEWPORT TOGGLES')

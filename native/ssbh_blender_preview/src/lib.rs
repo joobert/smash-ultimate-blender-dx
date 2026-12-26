@@ -1,6 +1,6 @@
 //! Offscreen Smash Ultimate renderer for Blender.
 //!
-//! Loads the same model folder SSBH Editor uses (`ssbh_wgpu`) and writes RGBA
+//! Loads the same model folders as SSBH Studio (its `ssbh_wgpu`) and writes RGBA
 //! frames for a Python `RenderEngine` to blit. Pose comes from Blender bone
 //! world matrices, not from converting Blender meshes.
 
@@ -8,7 +8,7 @@ use futures::executor::block_on;
 use glam::{Mat4, Vec4};
 use ssbh_wgpu::{
     load_render_models, CameraTransforms, ModelFolder, ModelRenderOptions, RenderModel,
-    RenderSettings, SharedRenderData, SsbhRenderer, REQUIRED_FEATURES, REQUIRED_LIMITS,
+    RenderSettings, SharedRenderData, SkinningSettings, SsbhRenderer, REQUIRED_FEATURES, REQUIRED_LIMITS,
 };
 #[cfg(windows)]
 mod gpu_share;
@@ -32,8 +32,10 @@ use wgpu::{
     RequestAdapterOptions, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
 };
 
-// Same format SSBH Editor / ssbh_wgpu_test use for screenshots.
+// Same format SSBH Studio uses for screenshots.
 const SURFACE_FORMAT: TextureFormat = TextureFormat::Rgba8UnormSrgb;
+/// Reads the output's sRGB bytes as they are, for the OpenGL share.
+const RAW_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 const MIN_SIZE: u32 = 8;
 const MAX_SIZE: u32 = 4096;
 const SCALE_U8_TO_F32: [f32; 256] = {
@@ -51,9 +53,14 @@ static LAST_ERROR: Mutex<Option<CString>> = Mutex::new(None);
 struct OutputTargets {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
-    readbacks: [wgpu::Buffer; 2],
+    raw_view: wgpu::TextureView,
+    /// Created by the first readback; the OpenGL share never needs them.
+    readbacks: [Option<wgpu::Buffer>; 2],
     padded_bpr: u32,
 }
+
+/// Inputs of the per-model lighting uniforms: frame, lighting serial, model serial.
+type ObjectKey = (u32, u64, u64);
 
 #[cfg(windows)]
 struct UnormBlit {
@@ -82,7 +89,6 @@ impl ModelCache {
             for (i, bone) in skel.bones.iter().enumerate().take(max_bones) {
                 let world = skel
                     .calculate_world_transform(bone)
-                    .map(|t| Mat4::from_cols_array_2d(&t))
                     .unwrap_or(Mat4::IDENTITY);
                 rest_inv.push(world.inverse());
                 bone_index_by_name.insert(bone.name.clone(), i);
@@ -149,12 +155,14 @@ pub struct Preview {
     gpu_presubmitted: bool,
     lighting: Option<ssbh_data::anim_data::AnimData>,
     lighting_frame: f32,
-    lighting_uploaded_frame: Option<f32>,
+    lighting_serial: u64,
+    models_serial: u64,
+    uploaded_object_key: Option<ObjectKey>,
+    settings: RenderSettings,
     clear_rgba: [f64; 4],
     matl_overrides: HashMap<(usize, String), ssbh_data::matl_data::MatlEntryData>,
     material_anim_path: String,
     material_anim: Option<ssbh_data::anim_data::AnimData>,
-    color_lut: Option<ssbh_wgpu::NutexbFile>,
 }
 
 fn set_error(msg: impl AsRef<str>) {
@@ -200,25 +208,18 @@ fn create_output(device: &wgpu::Device, width: u32, height: u32) -> OutputTarget
         usage: TextureUsages::RENDER_ATTACHMENT
             | TextureUsages::COPY_SRC
             | TextureUsages::TEXTURE_BINDING,
-        view_formats: &[],
+        view_formats: &[RAW_FORMAT],
     });
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    let buffer_size = padded_bpr as u64 * height as u64;
-    let make_readback = |label| {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size: buffer_size,
-            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        })
-    };
+    let raw_view = texture.create_view(&wgpu::TextureViewDescriptor {
+        format: Some(RAW_FORMAT),
+        ..Default::default()
+    });
     OutputTargets {
         texture,
         view,
-        readbacks: [
-            make_readback("ssbh_blender_preview_readback_0"),
-            make_readback("ssbh_blender_preview_readback_1"),
-        ],
+        raw_view,
+        readbacks: [None, None],
         padded_bpr,
     }
 }
@@ -246,9 +247,9 @@ fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
 
 @fragment
 fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let t = textureLoad(src, vec2<i32>(i32(pos.x), i32(pos.y)), 0);
-    // Keep Smash's own alpha (texture transparency). Do not force a mask.
-    return t;
+    // Premultiplied sRGB bytes, unchanged. The OpenGL shader decodes them, so
+    // dark colors keep their precision in 8 bits.
+    return textureLoad(src, vec2<i32>(pos.xy), 0);
 }
 "#
             .into(),
@@ -303,6 +304,18 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     }
 }
 
+/// The viewport only draws the normal materials, so do not compile shaders for the
+/// metamon (Ditto), light and dark (Final Smash) sets.
+fn drop_unused_materials(folder: &mut ModelFolder) {
+    if !folder.matls.iter().any(|(name, _)| name == "model.numatb") {
+        return; // The renderer falls back to whatever set the folder has.
+    }
+    folder.matls.retain(|(name, _)| {
+        !["metamon_model.numatb", "light_model.numatb", "dark_model.numatb"]
+            .contains(&name.as_str())
+    });
+}
+
 fn prefix_model_bones(folder: &mut ModelFolder, prefix: &str) {
     if prefix.is_empty() {
         return;
@@ -337,6 +350,8 @@ fn prefix_model_bones(folder: &mut ModelFolder, prefix: &str) {
 
 impl Preview {
     fn new() -> Result<Self, String> {
+        // Parse the shader database while the GPU device is created.
+        ssbh_wgpu::shader_database::ShaderDatabase::prewarm();
         // Blender's viewport is OpenGL. Probing extra backends from this
         // process can crash NVIDIA's Windows driver, so stay on DX12 there.
         // Linux uses Vulkan; macOS uses Metal.
@@ -360,6 +375,8 @@ impl Preview {
         let (device, queue) = block_on(adapter.request_device(&DeviceDescriptor {
             required_features: REQUIRED_FEATURES,
             required_limits: REQUIRED_LIMITS,
+            // One fighter needs far less than the large blocks wgpu reserves by default.
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
         }))
         .map_err(|e| format!("request_device failed: {e}"))?;
@@ -377,9 +394,8 @@ impl Preview {
             [0.0, 0.0, 0.0, 0.0],
             SURFACE_FORMAT,
         );
-        // Match SSBH Editor: Shaded + bloom. Training lights already keep exposure in range.
-        let mut settings = RenderSettings::default();
-        settings.render_bloom = true;
+        // SSBH Studio's defaults: shaded, with bloom and shadows.
+        let settings = RenderSettings::default();
         renderer.update_render_settings(&queue, &settings);
         let output = create_output(&device, width, height);
         Ok(Self {
@@ -414,12 +430,14 @@ impl Preview {
             gpu_presubmitted: false,
             lighting: None,
             lighting_frame: 0.0,
-            lighting_uploaded_frame: None,
+            lighting_serial: 0,
+            models_serial: 0,
+            uploaded_object_key: None,
+            settings,
             clear_rgba: [0.0, 0.0, 0.0, 0.0],
             matl_overrides: HashMap::new(),
             material_anim_path: String::new(),
             material_anim: None,
-            color_lut: None,
         })
     }
 
@@ -448,7 +466,7 @@ impl Preview {
                         layout: &blit.bind_layout,
                         entries: &[wgpu::BindGroupEntry {
                             binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&self.output.view),
+                            resource: wgpu::BindingResource::TextureView(&self.output.raw_view),
                         }],
                     });
                     self.gpu_view = Some(gpu_view);
@@ -485,11 +503,7 @@ impl Preview {
         }
         self.wait_pending();
         self.renderer
-            .resize(&self.device, width, height, scale);
-        // ssbh_wgpu's resize rebuilds post processing with its default LUT.
-        if let Some(lut) = &self.color_lut {
-            self.renderer.update_color_lut(&self.device, &self.queue, lut);
-        }
+            .resize(&self.device, &self.queue, width, height, scale);
         self.output = create_output(&self.device, width, height);
         #[cfg(windows)]
         {
@@ -505,7 +519,7 @@ impl Preview {
                             layout: &blit.bind_layout,
                             entries: &[wgpu::BindGroupEntry {
                                 binding: 0,
-                                resource: wgpu::BindingResource::TextureView(&self.output.view),
+                                resource: wgpu::BindingResource::TextureView(&self.output.raw_view),
                             }],
                         }));
                 }
@@ -529,7 +543,7 @@ impl Preview {
                                 entries: &[wgpu::BindGroupEntry {
                                     binding: 0,
                                     resource: wgpu::BindingResource::TextureView(
-                                        &self.output.view,
+                                        &self.output.raw_view,
                                     ),
                                 }],
                             });
@@ -556,7 +570,8 @@ impl Preview {
         if !path.is_dir() {
             return Err(format!("Model folder not found: {}", path.display()));
         }
-        let folder = ModelFolder::load_folder(path);
+        let mut folder = ModelFolder::load_folder(path);
+        drop_unused_materials(&mut folder);
         if folder.find_mesh().is_none() {
             return Err(format!(
                 "No .numshb in {}. Import a Smash model first.",
@@ -568,6 +583,7 @@ impl Preview {
             &self.queue,
             std::iter::once(&folder),
             &self.shared,
+            &self.settings,
         );
         self.model_caches = render_models
             .iter()
@@ -575,6 +591,7 @@ impl Preview {
             .collect();
         self.render_models = render_models;
         self.models = vec![folder];
+        self.models_serial += 1;
         self.bone_order_map.clear();
         self.primary_count = 1;
         self.loaded_path = path.to_string_lossy().into_owned();
@@ -587,6 +604,7 @@ impl Preview {
             return Err(format!("Extra model folder not found: {}", path.display()));
         }
         let mut folder = ModelFolder::load_folder(path);
+        drop_unused_materials(&mut folder);
         if folder.find_mesh().is_none() {
             return Err(format!("No .numshb in extra folder {}", path.display()));
         }
@@ -596,6 +614,7 @@ impl Preview {
             &self.queue,
             std::iter::once(&folder),
             &self.shared,
+            &self.settings,
         );
         if added.is_empty() {
             return Err(format!("ssbh_wgpu did not load extra folder {}", path.display()));
@@ -605,6 +624,7 @@ impl Preview {
         }
         self.render_models.extend(added);
         self.models.push(folder);
+        self.models_serial += 1;
         self.bone_order_map.clear();
         Ok(())
     }
@@ -654,20 +674,17 @@ impl Preview {
     fn load_lighting(&mut self, path: &Path) -> Result<(), String> {
         let data = ssbh_data::anim_data::AnimData::from_file(path)
             .map_err(|e| format!("Failed to load lighting: {e}"))?;
-        self.renderer
-            .update_stage_uniforms(&self.queue, &data, self.lighting_frame);
-        self.lighting_uploaded_frame = Some(self.lighting_frame);
         self.lighting = Some(data);
+        self.lighting_serial += 1;
         Ok(())
     }
 
     fn clear_lighting(&mut self) {
         self.lighting = None;
-        self.lighting_uploaded_frame = None;
-        self.renderer.reset_stage_uniforms(&self.queue);
+        self.lighting_serial += 1;
     }
 
-    /// `#replace_cubemap` for every material, as SSBH Editor's Stage Lighting window sets it.
+    /// `#replace_cubemap` for every material, as SSBH Studio's Stage Lighting window sets it.
     fn load_stage_cube_map(&mut self, path: &Path) -> Result<(), String> {
         let nutexb = ssbh_wgpu::NutexbFile::read_from_file(path)
             .map_err(|e| format!("Failed to load cube map {}: {e}", path.display()))?;
@@ -720,12 +737,10 @@ impl Preview {
             ));
         }
         self.renderer.update_color_lut(&self.device, &self.queue, &nutexb);
-        self.color_lut = Some(nutexb);
         Ok(())
     }
 
     fn clear_color_lut(&mut self) {
-        self.color_lut = None;
         self.renderer.reset_color_lut(&self.device, &self.queue);
     }
 
@@ -733,16 +748,46 @@ impl Preview {
         self.lighting_frame = if frame.is_finite() { frame } else { 0.0 };
     }
 
-    fn apply_lighting(&mut self, force: bool) {
-        let Some(data) = self.lighting.as_ref() else {
-            return;
-        };
-        if !force && self.lighting_uploaded_frame == Some(self.lighting_frame) {
-            return;
+    /// Upload what the renderer derives from the frame, lighting, pose and camera.
+    /// Call before encoding every frame; unchanged values are not uploaded again.
+    fn prepare_frame(&mut self) {
+        let key = (
+            self.lighting_frame.to_bits(),
+            self.lighting_serial,
+            self.models_serial,
+        );
+        if self.uploaded_object_key != Some(key) {
+            let lighting = self.lighting.as_ref();
+            // Drives scrolling and sprite-sheet UVs.
+            self.renderer
+                .update_current_frame(&self.queue, self.lighting_frame);
+            match lighting {
+                Some(data) => {
+                    self.renderer
+                        .update_stage_uniforms(&self.queue, data, self.lighting_frame)
+                }
+                None => self.renderer.reset_stage_uniforms(&self.queue),
+            }
+            for render_model in &mut self.render_models {
+                render_model.update_per_object(
+                    &self.queue,
+                    self.lighting_frame,
+                    &self.settings,
+                    lighting,
+                );
+            }
+            self.uploaded_object_key = Some(key);
         }
-        self.renderer
-            .update_stage_uniforms(&self.queue, data, self.lighting_frame);
-        self.lighting_uploaded_frame = Some(self.lighting_frame);
+        // Drawing means every model is loaded. Loading another one parses it again if needed.
+        self.shared.release_shader_code();
+        // Bone-parented and billboarded meshes follow the current pose and camera.
+        let camera = self.renderer.camera_transforms();
+        let skinning = SkinningSettings::default();
+        for (model, render_model) in self.models.iter().zip(self.render_models.iter_mut()) {
+            if render_model.is_visible {
+                render_model.update_per_world(&self.queue, &camera, model.find_skel(), &skinning);
+            }
+        }
     }
 
     fn set_bone_order(&mut self, names: &[&str]) {
@@ -826,7 +871,7 @@ impl Preview {
         let Some(anim) = self.material_anim.as_ref() else {
             return Ok(());
         };
-        // Same path SSBH Editor uses: animate_materials then upload uniforms.
+        // Same path SSBH Studio uses: animate_materials then upload uniforms.
         for (model_index, model) in self.models.iter().enumerate() {
             let Some(matl) = model.find_matl() else {
                 continue;
@@ -911,6 +956,9 @@ impl Preview {
 
     fn set_model_visible(&mut self, index: usize, visible: bool) {
         if let Some(render_model) = self.render_models.get_mut(index) {
+            if visible && !render_model.is_visible {
+                render_model.mark_skinning_dirty();
+            }
             render_model.is_visible = visible;
         }
     }
@@ -928,6 +976,7 @@ impl Preview {
             if !render_model.is_visible {
                 continue;
             }
+            let was_visible: Vec<bool> = render_model.meshes.iter().map(|m| m.is_visible).collect();
             // Apply name-level fallback first, then exact (name, subindex) overrides.
             for i in 0..count {
                 if let Some(indices) = cache.mesh_by_name.get(names[i]) {
@@ -948,6 +997,30 @@ impl Preview {
                     }
                 }
             }
+            // Hidden meshes are not skinned, so a mesh that reappears needs the current pose.
+            if render_model.meshes.iter().zip(was_visible).any(|(m, was)| m.is_visible && !was) {
+                render_model.mark_skinning_dirty();
+            }
+        }
+    }
+
+    fn readback_buffer(&mut self, slot: usize) -> wgpu::Buffer {
+        let size = self.output.padded_bpr as u64 * self.height as u64;
+        self.output.readbacks[slot]
+            .get_or_insert_with(|| {
+                self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("ssbh_blender_preview_readback"),
+                    size,
+                    usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                })
+            })
+            .clone()
+    }
+
+    fn unmap_readback(&self, slot: usize) {
+        if let Some(buffer) = &self.output.readbacks[slot] {
+            buffer.unmap();
         }
     }
 
@@ -958,7 +1031,7 @@ impl Preview {
             };
             let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
             let _ = rx.recv();
-            self.output.readbacks[i].unmap();
+            self.unmap_readback(i);
         }
     }
 
@@ -974,7 +1047,11 @@ impl Preview {
                 out.len()
             ));
         }
-        let mapped = self.output.readbacks[slot].slice(..).get_mapped_range();
+        let buffer = self.readback_buffer(slot);
+        let mapped = buffer
+            .slice(..)
+            .get_mapped_range()
+            .map_err(|e| format!("Map readback failed: {e}"))?;
         if padded == tight {
             out[..needed].copy_from_slice(&mapped[..needed]);
         } else {
@@ -985,9 +1062,7 @@ impl Preview {
             }
         }
         drop(mapped);
-        for a in out[..needed].iter_mut().skip(3).step_by(4) {
-            *a = if *a < 10 { 0 } else { 255 };
-        }
+        unpremultiply(&mut out[..needed]);
         self.cached.clear();
         self.cached.extend_from_slice(&out[..needed]);
         Ok(())
@@ -1009,7 +1084,7 @@ impl Preview {
     }
 
     fn submit_gpu_frame(&mut self) -> Result<(), String> {
-        self.apply_lighting(false);
+        self.prepare_frame();
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1092,7 +1167,6 @@ impl Preview {
         dest_w: u32,
         dest_h: u32,
         submit: bool,
-        cover_grid: bool,
         wait_presubmitted: bool,
     ) -> Result<(), String> {
         if self.render_models.is_empty() {
@@ -1117,12 +1191,6 @@ impl Preview {
                 dest_w,
                 dest_h,
                 wait_and_copy,
-                cover_grid,
-                [
-                    self.clear_rgba[0] as f32,
-                    self.clear_rgba[1] as f32,
-                    self.clear_rgba[2] as f32,
-                ],
             );
             if result.is_err() {
                 self.gpu_share = None;
@@ -1135,7 +1203,7 @@ impl Preview {
         }
         #[cfg(not(windows))]
         {
-            let _ = (dest_w, dest_h, submit, cover_grid, wait_presubmitted);
+            let _ = (dest_w, dest_h, submit, wait_presubmitted);
             Err("GPU present is Windows-only".into())
         }
     }
@@ -1144,7 +1212,8 @@ impl Preview {
         let Some(slot) = self.free_slot() else {
             return Ok(());
         };
-        self.apply_lighting(false);
+        self.prepare_frame();
+        let readback = self.readback_buffer(slot);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1170,7 +1239,7 @@ impl Preview {
                 origin: wgpu::Origin3d::ZERO,
             },
             wgpu::TexelCopyBufferInfo {
-                buffer: &self.output.readbacks[slot],
+                buffer: &readback,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(self.output.padded_bpr),
@@ -1185,7 +1254,7 @@ impl Preview {
         );
         let (sender, receiver) = mpsc::channel();
         encoder.map_buffer_on_submit(
-            &self.output.readbacks[slot],
+            &readback,
             wgpu::MapMode::Read,
             0..,
             move |result| {
@@ -1211,7 +1280,7 @@ impl Preview {
             match rx.try_recv() {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => {
-                    self.output.readbacks[slot].unmap();
+                    self.unmap_readback(slot);
                     return Err(format!("Map readback failed: {err:?}"));
                 }
                 Err(TryRecvError::Empty) => {
@@ -1231,7 +1300,7 @@ impl Preview {
                 .map_err(|e| format!("Map readback failed: {e:?}"))?;
         }
         self.copy_mapped(slot, out)?;
-        self.output.readbacks[slot].unmap();
+        self.unmap_readback(slot);
         Ok(true)
     }
 
@@ -1327,7 +1396,11 @@ impl Preview {
             .map_err(|e| format!("Map readback failed: {e:?}"))?;
         let padded = self.output.padded_bpr as usize;
         let rect = {
-            let mapped = self.output.readbacks[slot].slice(..).get_mapped_range();
+            let buffer = self.readback_buffer(slot);
+            let mapped = buffer
+                .slice(..)
+                .get_mapped_range()
+                .map_err(|e| format!("Map readback failed: {e}"))?;
             let rect = covered_rect(&mapped, padded, width, height);
             let [x, y, w, h] = rect.map(|v| v as usize);
             for row in 0..h {
@@ -1340,7 +1413,7 @@ impl Preview {
             }
             rect
         };
-        self.output.readbacks[slot].unmap();
+        self.unmap_readback(slot);
         Ok(Some(rect))
     }
 
@@ -1367,10 +1440,73 @@ impl Drop for Preview {
     }
 }
 
-/// Bounding box (x, y, w, h) of pixels with non-zero alpha in padded RGBA rows.
+fn srgb_to_linear(value: f32) -> f32 {
+    if value <= 0.04045 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(value: f32) -> f32 {
+    if value <= 0.0031308 {
+        value * 12.92
+    } else {
+        1.055 * value.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Image files store straight alpha, but rendered pixels are linear color times
+/// alpha. Without this, soft edges are saved with a dark outline.
+fn unpremultiply(pixels: &mut [u8]) {
+    for pixel in pixels.chunks_exact_mut(4) {
+        match pixel[3] {
+            255 => {}
+            0 => {
+                // Additive glow has color but no coverage. Straight alpha can't add
+                // light, so save it as a bright pixel that is as solid as it is bright.
+                let peak = pixel[0].max(pixel[1]).max(pixel[2]) as u32;
+                if peak < 8 {
+                    pixel[..3].fill(0);
+                    continue;
+                }
+                for channel in &mut pixel[..3] {
+                    *channel = ((*channel as u32 * 255 + peak / 2) / peak) as u8;
+                }
+                pixel[3] = peak as u8;
+            }
+            alpha => {
+                let alpha = alpha as f32 / 255.0;
+                for channel in &mut pixel[..3] {
+                    let linear = srgb_to_linear(*channel as f32 / 255.0) / alpha;
+                    *channel = (linear_to_srgb(linear.min(1.0)) * 255.0 + 0.5) as u8;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod unpremultiply_tests {
+    use super::unpremultiply;
+
+    #[test]
+    fn restores_edge_color_and_keeps_glow() {
+        // White at 50% coverage is stored as sRGB(0.502) = 188.
+        let mut pixels = [188, 188, 188, 128, 10, 20, 30, 255, 100, 50, 0, 0, 7, 7, 7, 0];
+        unpremultiply(&mut pixels);
+        assert!(pixels[0] >= 254, "{pixels:?}");
+        assert_eq!(pixels[3], 128);
+        assert_eq!(pixels[4..], [10, 20, 30, 255, 255, 128, 0, 100, 0, 0, 0, 0]);
+    }
+}
+
+/// Bounding box (x, y, w, h) of pixels with visible color or alpha in padded RGBA rows.
 /// Uses 64-bit (2-pixel) masked loads to scan uncached readback buffers ~8x faster.
 fn covered_rect(pixels: &[u8], padded: usize, width: usize, height: usize) -> [u32; 4] {
-    const ALPHA_MASK_2PX: u64 = 0xFF00_0000_FF00_0000;
+    // Any alpha, or additive glow bright enough to see (8/255 is 0.2% linear).
+    const VISIBLE_2PX: u64 = 0xFFF8_F8F8_FFF8_F8F8;
+    let visible = |px: &[u8]| px[3] != 0 || (px[0] | px[1] | px[2]) >= 8;
     let (mut x0, mut y0, mut x1, mut y1) = (width, height, 0, 0);
     let pairs = width / 2;
     let has_odd = (width & 1) != 0;
@@ -1380,26 +1516,26 @@ fn covered_rect(pixels: &[u8], padded: usize, width: usize, height: usize) -> [u
         for p in 0..pairs {
             let off = p * 8;
             let word = u64::from_le_bytes(row[off..off + 8].try_into().unwrap());
-            if (word & ALPHA_MASK_2PX) != 0 {
-                first = Some(if row[off + 3] != 0 { p * 2 } else { p * 2 + 1 });
+            if (word & VISIBLE_2PX) != 0 {
+                first = Some(if visible(&row[off..off + 4]) { p * 2 } else { p * 2 + 1 });
                 break;
             }
         }
-        if first.is_none() && has_odd && row[width * 4 - 1] != 0 {
+        if first.is_none() && has_odd && visible(&row[width * 4 - 4..]) {
             first = Some(width - 1);
         }
         let Some(first) = first else {
             continue;
         };
         let mut last = first;
-        if has_odd && row[width * 4 - 1] != 0 {
+        if has_odd && visible(&row[width * 4 - 4..]) {
             last = width - 1;
         } else {
             for p in (first / 2..pairs).rev() {
                 let off = p * 8;
                 let word = u64::from_le_bytes(row[off..off + 8].try_into().unwrap());
-                if (word & ALPHA_MASK_2PX) != 0 {
-                    last = if row[off + 7] != 0 { p * 2 + 1 } else { p * 2 };
+                if (word & VISIBLE_2PX) != 0 {
+                    last = if visible(&row[off + 4..off + 8]) { p * 2 + 1 } else { p * 2 };
                     break;
                 }
             }
@@ -1430,6 +1566,14 @@ mod covered_rect_tests {
         pixels[40 + 8 + 3] = 9; // (2, 2)
         assert_eq!(covered_rect(&pixels, 20, 4, 3), [1, 1, 2, 2]);
         assert_eq!(covered_rect(&vec![0u8; 60], 20, 4, 3), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn keeps_visible_glow_without_alpha() {
+        let mut pixels = vec![0u8; 16 * 2];
+        pixels[4] = 40; // (1, 0) red glow
+        pixels[16 + 12] = 3; // (3, 1) too dark to see
+        assert_eq!(covered_rect(&pixels, 16, 4, 2), [1, 0, 1, 1]);
     }
 
     #[test]
@@ -1526,7 +1670,7 @@ fn apply_matl_param(
 ) -> bool {
     for vec_param in &mut entry.vectors {
         if param_matches(vec_param.param_id, param) {
-            let next = ssbh_data::Vector4::new(xyzw[0], xyzw[1], xyzw[2], xyzw[3]);
+            let next = glam::Vec4::new(xyzw[0], xyzw[1], xyzw[2], xyzw[3]);
             if vec_param.data == next {
                 return false;
             }
@@ -1875,9 +2019,8 @@ pub unsafe extern "C" fn ssbh_preview_set_mesh_transforms(
             ) {
                 if let Some(mesh_indices) = cache.mesh_by_name.get(name) {
                     for &mesh_idx in mesh_indices {
-                        let mesh = &model.meshes[mesh_idx];
-                        if mesh.subindex == want_sub {
-                            mesh.set_object_transform(&preview.queue, matrix);
+                        if model.meshes[mesh_idx].subindex == want_sub {
+                            model.set_mesh_object_transform(&preview.queue, mesh_idx, matrix);
                         }
                     }
                 }
@@ -2108,7 +2251,6 @@ pub unsafe extern "C" fn ssbh_preview_present_gl(
             dest_width,
             dest_height,
             submit & 1 != 0,
-            submit & 2 != 0,
             submit & 4 != 0,
         )
     });
@@ -2456,6 +2598,10 @@ fn gif_add_frame(rgba: &[u8], width: u32, height: u32) -> Result<(), String> {
     let raw = RgbaImage::from_raw(width, height, rgba[..needed].to_vec())
         .ok_or_else(|| "Invalid GIF frame buffer".to_owned())?;
     let mut image = fit_gif_frame(raw);
+    // GIF pixels are either visible or transparent.
+    for pixel in image.pixels_mut() {
+        pixel[3] = if pixel[3] < 128 { 0 } else { 255 };
+    }
     let mut slot = gif_session()?;
     let session = slot.as_mut().ok_or_else(|| "GIF encoder is not active".to_owned())?;
     if session.width == 0 {

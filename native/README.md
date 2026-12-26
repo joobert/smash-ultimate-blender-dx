@@ -2,9 +2,10 @@
 
 The separate [native component math library](ik_match/README.md) (`native/bin/sub_ik_match_native.dll` / `libsub_ik_match_native.so` / `.dylib`) accelerates finger and custom component matching via `source/rig/components/component_native.py` with automatic NumPy fallbacks (`SUB_NATIVE_COMPONENTS=0` to disable). Its build and validation are independent from the viewport renderer described below.
 
-Blender's Python GPU overlay cannot match SSBH Editor. This crate wraps
-`ssbh_wgpu` (the same renderer SSBH Editor uses), renders offscreen, and the
-addon blits that image into a 3D View set to **Rendered**.
+Blender's Python GPU overlay cannot match the game. This crate wraps SSBH
+Studio's `ssbh_wgpu`, which generates its shaders from the game's decompiled
+ones, renders offscreen, and the addon blends that image into a 3D View set to
+**Rendered**.
 
 Solid / Material shading stay Workbench / EEVEE.
 
@@ -23,10 +24,16 @@ rectangle. Rebuild and replace the matching file when the crate changes.
 ## Build
 
 1. Put `ssbh_wgpu` at `native/vendor/ssbh_wgpu`.
-   - Copy the SSBH Editor `vendor/ssbh_wgpu` folder, or
-   - Clone [ScanMountGoat/ssbh_editor](https://github.com/ScanMountGoat/ssbh_editor)
-     at the commit in `native/ssbh_editor.rev` and copy `vendor/ssbh_wgpu`.
-2. Nightly or stable Rust 1.90+ (wgpu 29; `ordered-float` needs 1.90). With an older default toolchain, build with `cargo +nightly build --release`.
+   Copy `vendor/ssbh_wgpu` from an SSBH Studio checkout at the commit in
+   `native/ssbh_studio.rev`. The repository is private, so CI reads it with the
+   `SSBH_STUDIO_TOKEN` secret (read-only Contents access). To copy that exact
+   commit from a local checkout, run this from the addon folder:
+
+   ```
+   mkdir -p native/vendor
+   git -C ../ssbh_studio archive "$(cat native/ssbh_studio.rev)" vendor/ssbh_wgpu | tar -x -C native
+   ```
+2. A current nightly Rust, the toolchain CI uses. With an older default toolchain, build with `cargo +nightly build --release`.
 3. From `native/ssbh_blender_preview/`:
 
 ```
@@ -42,10 +49,20 @@ Copy the result over the shipped plugin:
 
 The addon searches `native/bin/` then `target/release/` then `target/debug/`.
 
+A plugin built on your own machine contains its folder paths. Before committing one,
+build with `RUSTFLAGS` set to `--remap-path-prefix=<your home folder>=/home`.
+
 Do not commit `vendor/`, `target/`, or `*.reload.dll`. Do not put a
 machine-specific path in `Cargo.toml`.
 
-The patch step adds per-mesh transforms and opaque coverage. Use a local vendor copy, not a junction to another checkout. CI applies the same patch.
+The patch step adds per-mesh transforms, pose uploads without the debug skeleton
+and opaque coverage, and shrinks render targets that only SSBH Studio's overlays
+use. It stops with an error if the renderer source changed underneath it. Use a
+local vendor copy, not a junction to another checkout. CI applies the same patch.
+
+Frames are premultiplied color in sRGB bytes. The addon decodes and blends them,
+so edges stay smooth and glow shows over the backdrop. Saved captures use
+straight alpha.
 
 ## Regression checks
 
