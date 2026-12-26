@@ -10,6 +10,13 @@ The updater shows every section newer than the user's installed version, and
 the "What's New" popup shows them once after the update installs. Sections
 that aren't headed by a version number (like "Unreleased") are never shown.
 
+## Unreleased
+
+- Auto Swing is rebuilt. It starts each piece of hair or cloth from a similar vanilla fighter or from its own values, plays every animation in the model's animation folder plus the current one, and fits physics, limits, collisions and connections until the cloth stays out of the body.
+- Auto Swing leaves a group alone unless it finds something clearly better, so good swing data is not replaced. Legs that show through gaps and cloth that is pulled apart count as faults too.
+- The Auto Swing panel says what happened to each group, and its buttons load the animations that still clip at the right moment. Esc stops a run.
+- Live Swing handles skirt chains (`Is Skirt`) like the game.
+
 ## 0.9.3 - 2026-12-23
 
 - Animation export runs about 4.5x faster, or 2.5x with a live IK rig.

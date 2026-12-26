@@ -1,8 +1,10 @@
 //! Host interface for the native live swing physics solver.
+mod auto_run;
 pub mod swing;
 
 use glam::{Mat4, Vec3};
 use prc::{ParamStruct, Prc, hash40::Hash40};
+use ssbh_data::skel_data::SkelData;
 use std::{
     io::Cursor,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -10,7 +12,7 @@ use std::{
 };
 use swing::native::contacts::Shape;
 use swing::{
-    SkelData, is_valid_transform,
+    SkeletonInput, is_valid_transform,
     prc::SwingPrc,
     preview::{Preview, Sample},
 };
@@ -38,7 +40,7 @@ unsafe fn bytes<'a>(p: *const u8, len: usize) -> Result<&'a [u8], String> {
     if len == 0 {
         return Ok(&[]);
     }
-    if p.is_null() || len > 64 * 1024 * 1024 {
+    if p.is_null() || len > 256 * 1024 * 1024 {
         return Err("Invalid input buffer".into());
     }
     Ok(unsafe { slice::from_raw_parts(p, len) })
@@ -92,7 +94,7 @@ pub unsafe extern "C" fn sub_swing_create(
     error_cap: usize,
 ) -> *mut Session {
     let result = catch_unwind(|| -> Result<Session, String> {
-        let skel = SkelData::from_json(unsafe { bytes(metadata, metadata_len)? })?;
+        let skel = SkeletonInput::from_json(unsafe { bytes(metadata, metadata_len)? })?;
         let data = SwingPrc::read_file(&mut Cursor::new(unsafe { bytes(data, data_len)? }))
             .map_err(|e| format!("Invalid swing PRC: {e:?}"))?;
         let blend = unsafe { bytes(blend, blend_len)? };

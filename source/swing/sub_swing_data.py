@@ -417,46 +417,24 @@ class SUB_PG_swing_group_chain(PropertyGroup):
     pass
 
 
-_UNTUNED_VALUES = ('air_resistance', 'water_resistance', 'friction_rate', 'goal_strength', 'inertial_mass',
-                   'local_gravity', 'fall_speed_scale', 'wind_affect')
-
-
-def chains_untuned(ssd, chain_names):
-    """True when every bone still has the values a new chain starts with (nothing tuned yet)."""
-    full = radians(180) - 1e-4
-    for name in chain_names:
-        chain = ssd.swing_bone_chains.get(name)
-        if chain is None:
-            continue
-        for bone in chain.swing_bones:
-            if any(abs(getattr(bone, prop) - 1.0) > 1e-6 for prop in _UNTUNED_VALUES):
-                return False
-            if any(abs(limit) < full for limit in (*bone.angle_z, *bone.angle_y)):
-                return False
-    return True
-
-
 def _swing_group_type_update(self, context):
-    kind = SWING_TYPES[self.swing_type]
-    self.connect_chains = kind.connect
-    # Vanilla values beat new-chain defaults, but overwriting values someone already tuned made results worse.
-    self.use_vanilla_physics = (self.swing_type != 'CUSTOM'
-                                and chains_untuned(self.id_data.sub_swing_data, [item.name for item in self.chains]))
+    self.use_vanilla_physics = self.connect_chains = self.swing_type != 'CUSTOM'
 
 
 class SUB_PG_swing_group(PropertyGroup):
     swing_type: EnumProperty(
         name='Type', items=type_items(), default='CUSTOM', update=_swing_group_type_update,
-        description='What these chains are; Auto Swing uses the matching vanilla physics and collisions')
+        description='What these chains are; Auto Swing starts from vanilla chains of this type')
     chains: CollectionProperty(type=SUB_PG_swing_group_chain)
     active_chain_index: IntProperty(name='Active Chain', default=0, options={'HIDDEN'})
     use_vanilla_physics: BoolProperty(
-        name='Vanilla Physics', default=False,
-        description='Set mass, goal strength, gravity, resistance, limits and sizes from vanilla chains of this type. '
-                    'On by default only for chains that still have new-chain values; turn off to keep your own')
+        name='Set Physics', default=False,
+        description='Set mass, goal strength, gravity, resistance and limits, starting from vanilla chains of this type '
+                    'or from the values the chains have. Turn off to keep your own and only fix collisions')
     connect_chains: BoolProperty(
-        name='Connect Neighbors', default=False,
-        description='Connect side-by-side chains of this group at every bone, like vanilla skirts and capes')
+        name='Set Connections', default=False,
+        description='Connect chains of this group that share cloth, like vanilla skirts and capes. '
+                    'Turn off to keep the connections you have')
     enabled: BoolProperty(name='Include', default=True, description='Include this group when running Auto Swing')
 
 

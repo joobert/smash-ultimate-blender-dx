@@ -759,6 +759,34 @@ class SUB_UL_swing_data_connections(UIList):
         draw_shape_item(layout, 'CONNECTION', item)
 
 
+def draw_auto_swing_report(layout: UILayout, arm_data):
+    from .auto_swing import last_report, verdict
+    report = last_report(arm_data)
+    if report is None:
+        return
+    col = layout.column(align=True)
+    animations = report['animations']
+    if animations:
+        col.label(text=f'Last run: tested with {animations} animation(s)')
+    else:
+        col.label(text='No animation to test with, so only the standing pose was checked', icon='ERROR')
+    for group in report['groups']:
+        alone = group['kept'] or group['skipped']
+        box = col.box().column(align=True)
+        count = len(group['chains'])
+        box.label(text=f'{group["label"]} ({count} chain{"" if count == 1 else "s"})',
+                  icon='CHECKMARK' if not alone else 'INFO')
+        box.label(text=verdict(group))
+        if group['like']:
+            fighter, bone = group['like']
+            box.label(text=f'Values started from {fighter} ({bone})')
+        for trouble in group['worst'][:3]:
+            row = box.row(align=True)
+            op = row.operator('sub.swing_auto_swing_show', text=trouble['animation'], icon='PLAY')
+            op.animation, op.frame = trouble['animation'], trouble['frame']
+            row.label(text=f'{trouble["bone"]} in {trouble["part"]}')
+
+
 class SUB_PT_swing_auto_swing(Panel, SwingPropertyPanel):
     bl_label = "Auto Swing"
     bl_parent_id = "SUB_PT_swing_data_master"
@@ -798,8 +826,9 @@ class SUB_PT_swing_auto_swing(Panel, SwingPropertyPanel):
             col.separator()
             col.operator('sub.swing_group_chain_add', text='', icon='RESTRICT_SELECT_OFF').source = 'SELECTED'
             settings = box.row()
-            settings.enabled = group.swing_type != 'CUSTOM'
-            settings.prop(group, 'use_vanilla_physics')
+            physics = settings.row()
+            physics.enabled = group.swing_type != 'CUSTOM'
+            physics.prop(group, 'use_vanilla_physics')
             settings.prop(group, 'connect_chains')
         row = layout.row(align=True)
         row.scale_y = 1.4
@@ -807,6 +836,7 @@ class SUB_PT_swing_auto_swing(Panel, SwingPropertyPanel):
         sub = row.row(align=True)
         sub.enabled = group is not None
         sub.operator('sub.swing_auto_swing', text='Selected Group').scope = 'ACTIVE'
+        draw_auto_swing_report(layout, context.object.data)
 
 
 class SUB_UL_swing_groups(UIList):

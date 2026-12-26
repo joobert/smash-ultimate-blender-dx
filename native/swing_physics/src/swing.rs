@@ -2,26 +2,19 @@
 use ::prc::hash40::Hash40;
 use glam::Mat4;
 use serde::Deserialize;
+use ssbh_data::skel_data::{BillboardType, BoneData, SkelData};
 use std::collections::HashSet;
 
 pub const MAX_BONE_COUNT: usize = 512;
 
+pub mod animation;
+pub mod auto;
 pub(crate) mod native;
 pub mod prc;
 pub mod preview;
 
-pub struct Bone {
-    pub name: String,
-    pub parent_index: Option<usize>,
-    pub transform: Mat4,
-}
-
-pub struct SkelData {
-    pub bones: Vec<Bone>,
-}
-
 #[derive(Deserialize)]
-struct SkeletonInput {
+pub struct SkeletonInput {
     bones: Vec<BoneInput>,
 }
 
@@ -32,18 +25,22 @@ struct BoneInput {
     transform: [f32; 16],
 }
 
-impl SkelData {
-    pub fn from_json(metadata: &[u8]) -> Result<Self, String> {
-        let input: SkeletonInput = serde_json::from_slice(metadata)
+impl SkeletonInput {
+    pub fn from_json(metadata: &[u8]) -> Result<SkelData, String> {
+        let input: Self = serde_json::from_slice(metadata)
             .map_err(|error| format!("Invalid swing skeleton metadata: {error}"))?;
-        let count = input.bones.len();
+        input.build()
+    }
+
+    pub fn build(self) -> Result<SkelData, String> {
+        let count = self.bones.len();
         if !(1..=MAX_BONE_COUNT).contains(&count) {
             return Err(format!(
                 "Swing preview requires between 1 and {MAX_BONE_COUNT} bones"
             ));
         }
         let mut bones = Vec::with_capacity(count);
-        for bone in input.bones {
+        for bone in self.bones {
             let transform = Mat4::from_cols_array(&bone.transform);
             if bone.name.is_empty()
                 || bone.parent_index.is_some_and(|parent| parent >= count)
@@ -54,10 +51,11 @@ impl SkelData {
                     bone.name
                 ));
             }
-            bones.push(Bone {
+            bones.push(BoneData {
                 name: bone.name,
                 parent_index: bone.parent_index,
                 transform,
+                billboard_type: BillboardType::Disabled,
             });
         }
         for index in 0..count {
@@ -69,7 +67,11 @@ impl SkelData {
                 return Err("Cyclic skeleton hierarchy".into());
             }
         }
-        Ok(Self { bones })
+        Ok(SkelData {
+            major_version: 1,
+            minor_version: 0,
+            bones,
+        })
     }
 }
 

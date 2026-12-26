@@ -1,9 +1,9 @@
 //! Viewport state and timeline sampling for the native solver.
-use super::SkelData;
 use super::native::{contacts::Shape, model::Model, solver};
 use super::prc::SwingPrc;
 use glam::{Mat4, Vec3};
 use prc::{ParamStruct, hash40::Hash40};
+use ssbh_data::skel_data::SkelData;
 
 #[derive(Default)]
 pub struct Clock {
@@ -305,9 +305,8 @@ impl Preview {
                 .map(|i| animated[i])
                 .unwrap_or(Mat4::IDENTITY);
             let local = parent.inverse() * animated[pose.model_index];
-            let (_, rotation, translation) = local.to_scale_rotation_translation();
-            pose.local_translation = translation;
-            pose.local_rotation = rotation;
+            pose.local_translation = local.w_axis.truncate();
+            pose.local_rotation = super::native::basis_rotation(local);
         }
         let count = model.state.bodies.len();
         // The viewport has no native stage environment. Wind is explicitly supplied
@@ -323,6 +322,7 @@ impl Preview {
                 colliders: &[],
                 collider_bindings: Some(&model.colliders),
                 environment: &environment,
+                walls: &model.walls,
                 ground: &ground,
                 wind: &wind,
                 seconds,

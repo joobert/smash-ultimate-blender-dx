@@ -5,11 +5,12 @@ use super::{
     contacts::{Body, Collider, Connection, Endpoint, Shape},
     output::PoseWeight,
     solver::{Chain, Particle, Pose, State},
+    walls::{self, Walls},
 };
 use crate::swing::prc::{RotateOrder, SwingPrc};
-use crate::swing::{MAX_BONE_COUNT, SkelData};
 use glam::{Mat4, Quat, Vec3};
 use prc::hash40::Hash40;
+use ssbh_data::skel_data::SkelData;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug)]
@@ -127,7 +128,10 @@ pub struct Model {
     pub state: State,
     pub poses: Vec<Pose>,
     pub colliders: Vec<BoundCollider>,
+    /// Shapes no bone uses, for the overlay.
     pub unassigned_colliders: Vec<BoundCollider>,
+    /// Up to two keep-out planes per runtime bone, see [super::walls].
+    pub walls: Vec<Walls>,
     pub bone_hashes: Vec<Hash40>,
     pub end_markers: Vec<(usize, usize)>,
 }
@@ -181,7 +185,7 @@ fn groups(chains: &[Chain], bodies: &[Body], connections: &[Connection]) -> Vec<
 
 impl Model {
     pub fn bind(swing: &SwingPrc, skel: &SkelData, worlds: &[Mat4]) -> Result<Self, String> {
-        if skel.bones.len() > MAX_BONE_COUNT {
+        if skel.bones.len() > crate::swing::animation::MAX_BONE_COUNT {
             return Err("Skeleton exceeds the swing preview bone limit".into());
         }
         if worlds.len() < skel.bones.len() {
@@ -352,6 +356,8 @@ impl Model {
         let mut bone_hashes = Vec::new();
         let mut runtime = HashMap::new();
         let mut end_markers = Vec::new();
+        let mut bone_walls: Vec<Walls> = Vec::new();
+        let mut rest: Option<Vec<Mat4>> = None;
         for (c, indices) in bound_chains {
             if indices.len() != c.params.len() {
                 return Err(format!(
@@ -390,7 +396,8 @@ impl Model {
                 }
                 let local = skel.bones[model_index].transform;
                 let tail = skel.bones[child].transform.w_axis.truncate();
-                let (_, rotation, translation) = local.to_scale_rotation_translation();
+                let rotation = super::basis_rotation(local);
+                let translation = local.w_axis.truncate();
                 let index = bodies.len();
                 runtime.insert(model_index, index);
                 chain.push(index);
@@ -401,11 +408,26 @@ impl Model {
                 });
                 bone_hashes.push(Hash40::new(&skel.bones[model_index].name.to_lowercase()));
                 let tip = binding::point(worlds[model_index], tail);
-                let mask = param
+                let mut mask = param
                     .collisions
                     .iter()
                     .filter_map(|name| names.get(name))
                     .fold(0, |mask, &bit| mask | bit);
+                // The loader replaces the colliders of an isskirt chain with walls
+                // and leaves the bone's collider mask empty.
+                bone_walls.push(if c.isskirt != 0 {
+                    let rest = rest.get_or_insert_with(|| walls::rest_worlds(skel));
+                    let used = param.collisions.iter().filter_map(|name| {
+                        colliders
+                            .iter()
+                            .find(|collider| collider.name == *name)
+                            .map(|collider| &collider.shape)
+                    });
+                    mask = 0;
+                    walls::build(rest, binding::point(rest[model_index], tail), used)
+                } else {
+                    Walls::default()
+                });
                 let flags = if c.curverotatex == 0 { 1 << 12 } else { 0 };
                 bodies.push(Body {
                     root: worlds[model_index].w_axis.truncate(),
@@ -560,6 +582,7 @@ impl Model {
             poses,
             colliders,
             unassigned_colliders,
+            walls: bone_walls,
             bone_hashes,
             end_markers,
         })

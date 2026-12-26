@@ -144,6 +144,8 @@ Edit Ultimate shader booleans, floats, vectors, textures, samplers, blend states
 
 Import, edit, and export `swing.prc` chains, per-bone physics, and collision shapes (spheres, ovals, ellipsoids, capsules, planes, and connections) under **Ultimate → Swing** and **Object Data Properties → Ultimate Swing Data**. Includes **Add Null Swing Bones** for terminal `_null` endpoints and reusable bone/chain presets.
 
+**Auto Swing** sets chains up for you: group them by what they are (skirt, cape, hair...), and it plays the fighter's animations with the game's physics to find values, limits, collision shapes, and connections that keep the cloth out of the body. Groups that are already good are left alone.
+
 Turn on **Live Swing Physics** to simulate swing bones right on the timeline (editable data or attached PRC, with automatic `swingblend.prc` loading, Smash Y-up or Blender Z-up wind, **Pause**, **Reset**, **Step 1/60 s**, **Whole Frames**, and **Show Collisions**).
 
 ### Armature Collection Presets

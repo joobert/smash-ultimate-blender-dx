@@ -1,5 +1,6 @@
 //! Stateful ordinary native update. Environment acquisition and PRC/skeleton
 //! binding supply resolved inputs; this module does not read capture files.
+use super::basis_rotation;
 use super::{
     AngularLimits, ForceBone, GoalInput, IntegrationInput, TimestepHistory, TipProjection, binding,
     chain, contacts, ground, output, preparation,
@@ -69,6 +70,9 @@ pub struct Frame<'a> {
     pub colliders: &'a [contacts::Collider],
     pub collider_bindings: Option<&'a [super::model::BoundCollider]>,
     pub environment: &'a [[contacts::Shape; 2]],
+    /// The walls of isskirt chains, one entry per runtime particle. They take
+    /// the same two plane slots as `environment` and win over it.
+    pub walls: &'a [super::walls::Walls],
     pub ground: &'a [Vec<ground::GroundLine>],
     pub wind: &'a [Vec3],
     pub seconds: f32,
@@ -96,22 +100,47 @@ impl State {
     /// persistent state or publish partially solved matrices to skinning.
     pub fn advance(&mut self, frame: &Frame<'_>) -> Result<Vec<Mat4>, StepError> {
         self.validate(frame)?;
-        let mut next = self.clone();
-        let result = next.advance_inner(frame)?;
-        if result.iter().any(|m| !m.is_finite())
-            || next
-                .bodies
-                .iter()
-                .any(|b| !b.tip.is_finite() || !b.root.is_finite())
-            || next
-                .particles
-                .iter()
-                .any(|p| !p.velocity.is_finite() || !p.local_rotation.is_finite())
-        {
-            return Err(StepError::NonFinite);
+        // Snapshot only mutable simulation fields — `chains` and `groups` topology are immutable.
+        let saved_bodies = self.bodies.clone();
+        let saved_particles = self.particles.clone();
+        let saved_connections = self.connections.clone();
+        let saved_history = self.history.clone();
+        let saved_prev_translation = self.previous_model_translation;
+        let saved_first_gravity = self.first_gravity;
+
+        match self.advance_inner(frame) {
+            Ok(result)
+                if result.iter().all(|m| m.is_finite())
+                    && self
+                        .bodies
+                        .iter()
+                        .all(|b| b.tip.is_finite() && b.root.is_finite())
+                    && self
+                        .particles
+                        .iter()
+                        .all(|p| p.velocity.is_finite() && p.local_rotation.is_finite()) =>
+            {
+                Ok(result)
+            }
+            Ok(_) => {
+                self.bodies = saved_bodies;
+                self.particles = saved_particles;
+                self.connections = saved_connections;
+                self.history = saved_history;
+                self.previous_model_translation = saved_prev_translation;
+                self.first_gravity = saved_first_gravity;
+                Err(StepError::NonFinite)
+            }
+            Err(err) => {
+                self.bodies = saved_bodies;
+                self.particles = saved_particles;
+                self.connections = saved_connections;
+                self.history = saved_history;
+                self.previous_model_translation = saved_prev_translation;
+                self.first_gravity = saved_first_gravity;
+                Err(err)
+            }
         }
-        *self = next;
-        Ok(result)
     }
 
     fn validate(&self, frame: &Frame<'_>) -> Result<(), StepError> {
@@ -133,6 +162,7 @@ impl State {
         if count != self.particles.len()
             || count != frame.poses.len()
             || count != frame.environment.len()
+            || count != frame.walls.len()
             || count != frame.ground.len()
             || frame.wind.len() != self.chains.len()
             || frame.animated_worlds.is_empty()
@@ -198,15 +228,24 @@ impl State {
         self.previous_model_translation = worlds[0].w_axis.truncate();
         let (translation, cancellation) =
             preparation::translation(frame.motion, root_delta, frame.seconds, dt);
-        for group in self.groups.clone() {
-            for &chain_index in &group {
+        let mut goals = Vec::new();
+        let mut forces = Vec::new();
+        let mut positions = Vec::new();
+        let mut selected = Vec::new();
+        let mut prepared_colliders = Vec::new();
+        let mut bone_frames = Vec::new();
+        for group_index in 0..self.groups.len() {
+            let group_len = self.groups[group_index].len();
+            for group_pos in 0..group_len {
+                let chain_index = self.groups[group_index][group_pos];
                 let chain = &self.chains[chain_index];
                 let parent = chain
                     .parent_model_index
                     .map(|i| worlds[i])
                     .unwrap_or(Mat4::IDENTITY);
                 let scale = binding::scale(parent);
-                let mut goals = Vec::with_capacity(chain.bones.len());
+                goals.clear();
+                goals.reserve(chain.bones.len());
                 for &index in &chain.bones {
                     let b = &mut self.bodies[index];
                     let p = &mut self.particles[index];
@@ -228,29 +267,26 @@ impl State {
                 let first = chain.bones[0];
                 self.bodies[first].root =
                     preparation::animated_point(parent, frame.poses[first].local_translation);
-                let mut forces: Vec<_> = chain
-                    .bones
-                    .iter()
-                    .map(|&index| {
-                        let b = &mut self.bodies[index];
-                        b.contact = false;
-                        let mut acceleration = if b.flags & 4 == 0 {
-                            gravity
-                        } else {
-                            Vec3::ZERO
-                        };
-                        if b.flags & 2 == 0 {
-                            acceleration *= self.particles[index].gravity_multiplier;
-                        }
-                        ForceBone {
-                            tip: b.tip,
-                            acceleration,
-                            child_response: self.particles[index].child_response,
-                        }
-                    })
-                    .collect();
+                forces.clear();
+                forces.extend(chain.bones.iter().map(|&index| {
+                    let b = &mut self.bodies[index];
+                    b.contact = false;
+                    let mut acceleration = if b.flags & 4 == 0 {
+                        gravity
+                    } else {
+                        Vec3::ZERO
+                    };
+                    if b.flags & 2 == 0 {
+                        acceleration *= self.particles[index].gravity_multiplier;
+                    }
+                    ForceBone {
+                        tip: b.tip,
+                        acceleration,
+                        child_response: self.particles[index].child_response,
+                    }
+                }));
                 super::propagate_child_acceleration(&mut forces);
-                for (&index, force) in chain.bones.iter().zip(forces) {
+                for (&index, force) in chain.bones.iter().zip(forces.iter()) {
                     let b = &mut self.bodies[index];
                     let p = &mut self.particles[index];
                     p.previous_tip = b.tip;
@@ -272,22 +308,19 @@ impl State {
                         skip_drag: b.flags & (1 << 9) != 0,
                     });
                 }
-                let mut positions: Vec<_> = chain
-                    .bones
-                    .iter()
-                    .map(|&i| chain::BonePosition {
-                        root: self.bodies[i].root,
-                        tip: self.bodies[i].tip,
-                        rest_length: self.particles[i].local_tail.x,
-                    })
-                    .collect();
+                positions.clear();
+                positions.extend(chain.bones.iter().map(|&i| chain::BonePosition {
+                    root: self.bodies[i].root,
+                    tip: self.bodies[i].tip,
+                    rest_length: self.particles[i].local_tail.x,
+                }));
                 chain::project_lengths(&mut positions, scale);
-                for (&i, position) in chain.bones.iter().zip(positions) {
+                for (&i, position) in chain.bones.iter().zip(positions.iter()) {
                     self.bodies[i].root = position.root;
                     self.bodies[i].tip = position.tip;
                 }
                 let mut root = self.bodies[first].root;
-                for (&index, goal) in chain.bones.iter().zip(goals) {
+                for (&index, &goal) in chain.bones.iter().zip(goals.iter()) {
                     let b = &mut self.bodies[index];
                     let p = &mut self.particles[index];
                     b.tip = super::apply_wind(
@@ -315,18 +348,18 @@ impl State {
                     root = b.tip;
                 }
             }
-            let selected: Vec<_> = group
-                .iter()
-                .flat_map(|&i| self.chains[i].bones.iter().copied())
-                .collect();
+            selected.clear();
+            for &i in &self.groups[group_index] {
+                selected.extend(self.chains[i].bones.iter().copied());
+            }
             // A preceding dependency group may move a collider's attachment bone.
-            let prepared_colliders = frame.collider_bindings.map(|bindings| {
-                bindings
-                    .iter()
-                    .map(|b| b.world(&worlds))
-                    .collect::<Vec<_>>()
-            });
-            let colliders = prepared_colliders.as_deref().unwrap_or(frame.colliders);
+            let colliders = if let Some(bindings) = frame.collider_bindings {
+                prepared_colliders.clear();
+                prepared_colliders.extend(bindings.iter().map(|b| b.world(&worlds)));
+                prepared_colliders.as_slice()
+            } else {
+                frame.colliders
+            };
             contacts::collide_bones(&mut self.bodies, &selected, colliders);
             contacts::collide_connections(
                 &mut self.bodies,
@@ -337,9 +370,18 @@ impl State {
             contacts::cache_connection_targets(&self.bodies, &mut self.connections, model_scale);
             contacts::apply_connection_targets(&mut self.bodies, &selected, &self.connections);
             for &index in &selected {
-                contacts::collide_environment(&mut self.bodies[index], &frame.environment[index]);
+                let walls = &frame.walls[index];
+                if walls.is_empty() {
+                    contacts::collide_environment(
+                        &mut self.bodies[index],
+                        &frame.environment[index],
+                    );
+                } else {
+                    contacts::collide_environment(&mut self.bodies[index], &walls.world(&worlds));
+                }
             }
-            for &chain_index in &group {
+            for group_pos in 0..group_len {
+                let chain_index = self.groups[group_index][group_pos];
                 let chain = &self.chains[chain_index];
                 let parent = chain
                     .parent_model_index
@@ -349,7 +391,7 @@ impl State {
                 let first = chain.bones[0];
                 let mut root =
                     preparation::animated_point(parent, frame.poses[first].local_translation);
-                let mut parent_rotation = parent.to_scale_rotation_translation().1;
+                let mut parent_rotation = basis_rotation(parent);
                 for &index in &chain.bones {
                     let b = &mut self.bodies[index];
                     let p = &mut self.particles[index];
@@ -425,17 +467,15 @@ impl State {
                     parent_rotation *= p.local_rotation;
                     root = b.tip;
                 }
+                bone_frames.clear();
+                bone_frames.extend(chain.bones.iter().map(|&i| output::BoneFrame {
+                    local_rotation: self.particles[i].local_rotation,
+                    length: self.particles[i].stored_length,
+                }));
                 let frames = output::chain_frames(
                     parent,
                     frame.poses[first].local_translation,
-                    &chain
-                        .bones
-                        .iter()
-                        .map(|&i| output::BoneFrame {
-                            local_rotation: self.particles[i].local_rotation,
-                            length: self.particles[i].stored_length,
-                        })
-                        .collect::<Vec<_>>(),
+                    &bone_frames,
                 );
                 if let Some(marker) = chain.end_marker {
                     let last = *chain.bones.last().unwrap();

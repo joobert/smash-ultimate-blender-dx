@@ -121,4 +121,16 @@ ui.SUB_PT_swing_auto_swing.draw(SimpleNamespace(layout=Recorder(auto_log)), Simp
 assert ('list', 'swing_groups') in auto_log and ('list', 'chains') in auto_log, auto_log
 assert ('prop', 'swing_type') in auto_log and ('prop', 'use_vanilla_physics') in auto_log
 assert ('operator', 'sub.swing_auto_swing') in auto_log and ('set', 'scope', 'ALL') in auto_log
+
+# After a run it says what happened to every group, and jumps to what still clips.
+auto = importlib.import_module(MODULE + '.source.swing.auto_swing')
+score = dict(clipping=0.5, cost=1.0)
+piece = dict(label='Hair', chains=[0], like=['daisy', 's_hair1'], before=score, after=dict(clipping=0.1, cost=0.2),
+             kept=False, skipped=None, worst=[dict(animation='c05attackairn', frame=12, bone='S_Hair1', part='Head')])
+obj.data[auto._RUN] = 1
+auto._REPORTS[obj.data.session_uid] = (1, dict(groups=[piece], animations=40))
+assert auto.verdict(piece) == '80% less clipping'
+report_log = []
+ui.SUB_PT_swing_auto_swing.draw(SimpleNamespace(layout=Recorder(report_log)), SimpleNamespace(object=obj))
+assert ('operator', 'sub.swing_auto_swing_show') in report_log and ('set', 'frame', 12) in report_log, report_log
 print('SWING_AUTO_SWING_PANEL_OK')

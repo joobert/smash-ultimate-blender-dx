@@ -12,8 +12,10 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 glam = "0.34.3"
 prc-rs = "1.6.1"
+rayon = "1.12"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+ssbh_data = { git = "https://github.com/ultimate-research/ssbh_lib", rev = "142889a" }
 
 [profile.release]
 lto = "thin"

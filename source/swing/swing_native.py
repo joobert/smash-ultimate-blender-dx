@@ -56,6 +56,64 @@ def _library():
     return lib
 
 
+@lru_cache(maxsize=1)
+def _auto_library():
+    lib = _library()
+    try:
+        for name, result, args in (
+            ('start', ctypes.c_void_p, [*[_BYTES, _SIZE] * 3, _BYTES, _SIZE]),
+            ('poll', ctypes.c_int32, [ctypes.c_void_p, _FLOATS, _BYTES, _SIZE]),
+            ('cancel', None, [ctypes.c_void_p]),
+            ('result', _SIZE, [ctypes.c_void_p, _BYTES, _SIZE]),
+            ('free', None, [ctypes.c_void_p]),
+        ):
+            fn = getattr(lib, 'sub_swing_auto_' + name)
+            fn.restype, fn.argtypes = result, args
+    except AttributeError as exc:
+        raise SwingPhysicsError('This swing library is too old for Auto Swing. Update the plugin') from exc
+    return lib
+
+
+class AutoRun:
+    """An Auto Swing run on the library's own threads."""
+
+    def __init__(self, request, data, swing_bytes):
+        self._handle = None
+        self._lib = _auto_library()
+        text = json.dumps(request, allow_nan=False, separators=(',', ':')).encode('utf-8')
+        error = ctypes.create_string_buffer(2048)
+        self._handle = self._lib.sub_swing_auto_start(
+            text, len(text), data, len(data), swing_bytes, len(swing_bytes), error, len(error))
+        if not self._handle:
+            message = error.value.decode('utf-8', errors='replace')
+            raise SwingPhysicsError(message or 'Could not start Auto Swing')
+        self._text = ctypes.create_string_buffer(1024)
+
+    def __del__(self):
+        self.close()
+
+    def close(self):
+        """Forget the run. One that is still working stops by itself."""
+        if self._handle:
+            self._lib.sub_swing_auto_free(self._handle)
+            self._handle = None
+
+    def poll(self):
+        """(progress from 0 to 1, what it is doing), or None in place of the text when it is done."""
+        progress = ctypes.c_float()
+        state = self._lib.sub_swing_auto_poll(self._handle, ctypes.byref(progress), self._text, len(self._text))
+        text = self._text.value.decode('utf-8', errors='replace')
+        if state < 0:
+            raise SwingPhysicsError(text or 'Auto Swing failed')
+        return progress.value, text if state else None
+
+    def result(self):
+        size = self._lib.sub_swing_auto_result(self._handle, None, 0)
+        buf = ctypes.create_string_buffer(size + 1)
+        self._lib.sub_swing_auto_result(self._handle, buf, len(buf))
+        return json.loads(buf.value)
+
+
 class Session:
     """Own one native solver instance and its ordered set of bones."""
 

@@ -309,6 +309,7 @@ classes = [
     source.swing.operators.SUB_OT_swing_select_active_bone,
     source.swing.operators.SUB_OT_swing_shape_attach,
     source.swing.auto_swing.SUB_OT_swing_auto_swing,
+    source.swing.auto_swing.SUB_OT_swing_auto_swing_show,
     source.swing.auto_swing.SUB_OT_swing_group_add,
     source.swing.auto_swing.SUB_OT_swing_group_remove,
     source.swing.auto_swing.SUB_OT_swing_group_detect,

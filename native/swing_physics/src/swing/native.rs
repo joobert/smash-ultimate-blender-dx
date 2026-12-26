@@ -14,6 +14,7 @@ pub mod model;
 pub mod output;
 pub mod preparation;
 pub mod solver;
+pub mod walls;
 
 /// Userdata +0xe18 and +0xe1c..+0xe3c. Initialization is explicit because
 /// constructing a history must not invent the game's reset/warm-up policy.
@@ -64,6 +65,63 @@ pub fn reconstruct_velocity(
         velocity * (1.0 - timestep * friction)
     } else {
         velocity
+    }
+}
+
+/// Rotation of a world/local matrix as the native update extracts it at
+/// main+0x3694c50..0x3694eb0. Each basis axis is normalized on its own, with no
+/// orthogonalization. The four candidate terms 1 +/- m00 +/- m11 +/- m22 use the
+/// sign tables at 0x4467200, 0x4469e60 and 0x4468b50. The largest is kept with
+/// `<=` comparisons in x, y, z, w order (ties go to the later term). The quaternion
+/// is assembled from off-diagonal sums/differences and renormalized twice with
+/// refined reciprocal square roots.
+///
+/// Always returns a unit-length quaternion; glam's `from_mat3` does not for
+/// sheared matrices, which pushes local directions past x = 1, where the angular
+/// clamp snaps them onto the rest axis.
+pub fn basis_rotation(matrix: glam::Mat4) -> glam::Quat {
+    let axis = |v: glam::Vec4| {
+        let v = v.truncate();
+        let squared = v * v;
+        v * (1.0 / ((squared.z + squared.x) + (0.0 + squared.y)).sqrt())
+    };
+    let (x, y, z) = (
+        axis(matrix.x_axis),
+        axis(matrix.y_axis),
+        axis(matrix.z_axis),
+    );
+    let terms = [
+        ((x.x - y.y) - z.z) + 1.0,
+        ((-x.x + y.y) - z.z) + 1.0,
+        ((-x.x - y.y) + z.z) + 1.0,
+        ((x.x + y.y) + z.z) + 1.0,
+    ];
+    let mut branch = 0;
+    for (k, &term) in terms.iter().enumerate().skip(1) {
+        if terms[branch] <= term {
+            branch = k;
+        }
+    }
+    let q = match branch {
+        0 => glam::Vec4::new(terms[0], y.x + x.y, z.x + x.z, y.z - z.y),
+        1 => glam::Vec4::new(y.x + x.y, terms[1], z.y + y.z, z.x - x.z),
+        2 => glam::Vec4::new(z.x + x.z, z.y + y.z, terms[2], x.y - y.x),
+        _ => glam::Vec4::new(y.z - z.y, z.x - x.z, x.y - y.x, terms[3]),
+    };
+    let normalize = |q: glam::Vec4| {
+        let squared = q * q;
+        let length2 = (squared.z + squared.x) + (squared.w + squared.y);
+        if length2 == 0.0 {
+            glam::Vec4::ZERO
+        } else {
+            q * float::inverse_sqrt(length2)
+        }
+    };
+    let q = normalize(normalize(q));
+    if q == glam::Vec4::ZERO || !q.is_finite() {
+        glam::Quat::IDENTITY
+    } else {
+        glam::Quat::from_vec4(q)
     }
 }
 
@@ -324,6 +382,51 @@ pub fn predict_tip(input: &IntegrationInput) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sheared_parent_rotation_is_unit_and_does_not_snap_to_rest_axis() {
+        use glam::{Mat4, Quat};
+        // Non-uniform child scale under a rotated parent produces inherited shear.
+        let parent = Mat4::from_quat(Quat::from_rotation_z(0.7))
+            * Mat4::from_scale(Vec3::new(1.0, 1.6, 0.8))
+            * Mat4::from_quat(Quat::from_rotation_y(0.9));
+        assert!((parent.to_scale_rotation_translation().1.length() - 1.0).abs() > 1e-3);
+        let rotation = basis_rotation(parent);
+        assert!(
+            (rotation.length() - 1.0).abs() < 1e-6,
+            "{}",
+            rotation.length()
+        );
+        // A direction 3 degrees from the rest axis must keep its offset rather
+        // than being collapsed onto the axis by x > 1 in the native atan2.
+        let world = rotation * Quat::from_rotation_z(3f32.to_radians()) * Vec3::X;
+        let local = rotation.conjugate() * world;
+        let limits = AngularLimits {
+            min_z: -1.0,
+            max_z: 1.0,
+            min_y: -1.0,
+            max_y: 1.0,
+            resistance_z: 0.0,
+            resistance_y: 0.0,
+        };
+        let clamped = clamp_angular_direction(local, &limits, 1.0 / 60.0, false);
+        assert!(
+            (clamped.y.asin().to_degrees() - 3.0).abs() < 0.01,
+            "{clamped:?}"
+        );
+    }
+
+    #[test]
+    fn basis_rotation_matches_glam_for_rigid_matrices() {
+        use glam::{EulerRot, Mat4, Quat};
+        for i in 0..200 {
+            let t = i as f32 * 0.37;
+            let q = Quat::from_euler(EulerRot::ZYX, t, t * 1.7 - 2.0, t * 0.53 + 1.0);
+            let m = Mat4::from_scale_rotation_translation(Vec3::splat(1.3), q, Vec3::ONE);
+            let r = basis_rotation(m);
+            assert!(r.dot(q).abs() > 1.0 - 1e-5, "{i}: {r:?} vs {q:?}");
+        }
+    }
+
     #[test]
     fn zero_rate_preserves_history() {
         let mut history = TimestepHistory {
