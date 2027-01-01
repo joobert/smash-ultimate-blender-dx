@@ -25,6 +25,8 @@ It grew out of [ssbucarlos/smash-ultimate-blender](https://github.com/ssbucarlos
 
 If you only want basic vanilla model and animation import/export, [ssbucarlos/smash-ultimate-blender](https://github.com/ssbucarlos/smash-ultimate-blender) is still out there. Use **Smash Ultimate Blender Deluxe** when you want the full rigging, animation, and shader toolkit.
 
+It works together with [Ultimate Studio](https://github.com/joobert/ultimate-studio), the desktop editor for movesets, effects, stages and audio: [send models and animations back and forth](#open-in-ultimate-studio) with one click.
+
 ![Mario in Smash Viewport with the Ultimate tab](docs/readme/blender-overview.png)
 
 ## Smash Viewport
