@@ -1,4 +1,4 @@
-"""Open what SSBH Studio sends: models, animations, swing.prc, stage lights and SHPC grids."""
+"""Open what Ultimate Studio sends: models, animations, swing.prc, stage lights and SHPC grids."""
 import json
 import os
 
@@ -60,8 +60,8 @@ def _remove_model(armature):
 
 class SUB_OP_link_open(BatchOperator, Operator):
     bl_idname = 'sub.link_open'
-    bl_label = 'Open from SSBH Studio'
-    bl_description = 'Import the files SSBH Studio sent'
+    bl_label = 'Open from Ultimate Studio'
+    bl_description = 'Import the files Ultimate Studio sent'
     bl_options = {'INTERNAL', 'UNDO'}
 
     request: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
@@ -76,7 +76,7 @@ class SUB_OP_link_open(BatchOperator, Operator):
 
         items = request_items(json.loads(self.request))
         if not items:
-            self.report({'ERROR'}, 'SSBH Studio sent files that are no longer there')
+            self.report({'ERROR'}, 'Ultimate Studio sent files that are no longer there')
             return {'CANCELLED'}
         _ensure_object_mode(context)
 
@@ -106,7 +106,7 @@ class SUB_OP_link_open(BatchOperator, Operator):
                     done = True
                 else:
                     old = armature if self.existing == 'REPLACE' else None
-                    with Progress(context, total=1, label='Opening from SSBH Studio',
+                    with Progress(context, total=1, label='Opening from Ultimate Studio',
                                   modal=getattr(self, '_batch_timer', None) is not None) as progress:
                         yield from progress.before_item(0, os.path.basename(entry['folder']))
                         # Import first, so a file that can't be read costs nothing.
@@ -124,7 +124,7 @@ class SUB_OP_link_open(BatchOperator, Operator):
                 _make_active(context, armature)
             if not plan.is_empty():
                 total = bool(plan.swing_files) + len(plan.stage_lights) + len(plan.shpc_files) + bool(plan.animations)
-                with Progress(context, total=total, label='Opening from SSBH Studio',
+                with Progress(context, total=total, label='Opening from Ultimate Studio',
                               modal=getattr(self, '_batch_timer', None) is not None, cancellable=True) as progress:
                     result = yield from SUB_OP_drop_import._import_plan(self, context, plan, progress)
                 if result == {'FINISHED'}:
@@ -135,7 +135,7 @@ class SUB_OP_link_open(BatchOperator, Operator):
         context.scene.sub_scene_properties.ui_hub_tab = _HUB_TABS[items[-1]['kind']]
         remember_item(context, items[-1]['kind'].upper())
         if done and not failed:
-            self.report({'INFO'}, f'Opened {describe(items)} from SSBH Studio')
+            self.report({'INFO'}, f'Opened {describe(items)} from Ultimate Studio')
         return {'FINISHED'} if done else {'CANCELLED'}
 
 
@@ -166,7 +166,7 @@ class SUB_OP_link_choose(Operator):
         layout = self.layout
         layout.label(text=f"'{self.model}' is already in this scene.", translate=False)
         layout.column().prop(self, 'choice', expand=True)
-        note = {'KEEP': 'Any animation SSBH Studio sent still loads onto it.',
+        note = {'KEEP': 'Any animation Ultimate Studio sent still loads onto it.',
                 'REPLACE': 'Your unexported edits to it, and its animation, are lost.',
                 'COPY': ''}[self.choice]
         layout.label(text=note)
@@ -228,7 +228,7 @@ def _poll():
                 _waiting.pop(0)
     except Exception as error:
         _waiting[:1] = []
-        print(f'SSBH Studio link: could not open the files sent: {error}')
+        print(f'Ultimate Studio link: could not open the files sent: {error}')
     return POLL_SECONDS
 
 
@@ -236,7 +236,7 @@ classes = (SUB_OP_link_open, SUB_OP_link_choose)
 
 
 def start():
-    """Listen for SSBH Studio. Background Blender (renders, scripts) never does."""
+    """Listen for Ultimate Studio. Background Blender (renders, scripts) never does."""
     global _listener
     if _listener is not None or bpy.app.background:
         return
@@ -246,7 +246,7 @@ def start():
         if request is not None:
             _waiting.append(request)
     except OSError as error:
-        print(f'SSBH Studio link: not available: {error}')
+        print(f'Ultimate Studio link: not available: {error}')
         return
     bpy.app.timers.register(_poll, first_interval=0.5, persistent=True)
 

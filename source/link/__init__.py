@@ -1,4 +1,4 @@
-"""Open the same files in SSBH Studio and Blender with one button, in either direction."""
+"""Open the same files in Ultimate Studio and Blender with one button, in either direction."""
 import atexit
 
 import bpy

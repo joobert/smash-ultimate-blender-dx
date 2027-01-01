@@ -149,12 +149,12 @@ mod tests {
         assert_eq!(0, flags & 6);
     }
     #[test]
-    #[ignore = "set SSBH_SWING_FIXTURE and SSBH_SWING_NATIVE_TRACE"]
+    #[ignore = "set SSBU_SWING_FIXTURE and SSBU_SWING_NATIVE_TRACE"]
     fn local_native_blend_fields() {
-        let swing = std::path::PathBuf::from(std::env::var("SSBH_SWING_FIXTURE").unwrap());
+        let swing = std::path::PathBuf::from(std::env::var("SSBU_SWING_FIXTURE").unwrap());
         let doc = prc::open(swing.with_file_name("swingblend.prc")).unwrap();
         let trace: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(std::env::var("SSBH_SWING_NATIVE_TRACE").unwrap()).unwrap(),
+            &std::fs::read(std::env::var("SSBU_SWING_NATIVE_TRACE").unwrap()).unwrap(),
         )
         .unwrap();
         let sample = trace["samples"]

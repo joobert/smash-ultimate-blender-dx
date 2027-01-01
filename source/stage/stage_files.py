@@ -230,7 +230,7 @@ def default_motion(model_folder, motion_root) -> Path | None:
 
 
 def _find_models(root):
-    """Model folders below ``root``, in SSBH Studio's order (it sorts by path)."""
+    """Model folders below ``root``, in Ultimate Studio's order (it sorts by path)."""
     base = root / "model"
     found = []
 

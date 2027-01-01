@@ -723,7 +723,7 @@ def _playback_range(scene):
 def _clock(scene, previous, target, playing, fraction, held_seconds=0.):
     """Return 1-tick-per-frame scene samples, interpolation, and seek/reset state.
 
-    Matches Smash Ultimate and SSBH Studio: each timeline frame advances one
+    Matches Smash Ultimate and Ultimate Studio: each timeline frame advances one
     fixed 1/60 s solver tick regardless of viewport playback FPS.
     """
     if previous is None:

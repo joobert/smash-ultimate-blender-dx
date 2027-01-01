@@ -1,4 +1,4 @@
-"""The SSBH Studio hand-off protocol: records, tokens, stale apps and the inbox."""
+"""The Ultimate Studio hand-off protocol: records, tokens, stale apps and the inbox."""
 import importlib.util
 import json
 import os

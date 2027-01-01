@@ -1,4 +1,4 @@
-//! SHAN/TPCB ambient probes (`chara.shpcanim`, `stage.shpcanim`), as SSBH Studio reads them.
+//! SHAN/TPCB ambient probes (`chara.shpcanim`, `stage.shpcanim`), as Ultimate Studio reads them.
 //! Format research: https://github.com/ultimate-research/shpc (MIT).
 
 const BASIS_MIN: [f32; 4] = [0.1481, -0.2962, -0.08551, 0.35544];

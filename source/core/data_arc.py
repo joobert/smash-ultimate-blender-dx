@@ -5,7 +5,7 @@ and file names (ArcExplorer's ``Hashes.txt``). Paths come out the way ArcExplore
 lowercase, ``/`` separated, and with ``stream:/`` as ``stream/``.
 
 The table layout follows smash-arc (https://github.com/jam1garner/smash-arc, MIT) by way of
-SSBH Studio's reader. This module doesn't use Blender; ``game_files`` connects it to the add-on.
+Ultimate Studio's reader. This module doesn't use Blender; ``game_files`` connects it to the add-on.
 """
 from __future__ import annotations
 

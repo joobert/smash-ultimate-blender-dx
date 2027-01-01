@@ -99,7 +99,7 @@ with TemporaryDirectory() as directory:
     assert not state.binding_error
 
 # Clock sampling is 1 tick per animation frame regardless of viewport FPS,
-# matching Smash Ultimate and SSBH Studio. A forward loop continues dynamics
+# matching Smash Ultimate and Ultimate Studio. A forward loop continues dynamics
 # and an explicit seek or ordinary backwards edit reinitializes them.
 times, alpha, reset = live._clock(scene, 1., 2., True, 0.)
 assert times == [2.] and alpha == 0. and not reset

@@ -1,6 +1,6 @@
 """Auto-load and auto-hide held items and grab/throw victims from a Smash Ultimate game dump.
 
-Follows the animation-name rules from ssbh_studio (``src/moves/preview_extras.rs``):
+Follows the animation-name rules from Ultimate Studio (``crates/ssbu_moves/src/preview_extras.rs``):
 - Item swing/use animations (e.g. ``f02itembatswing4``, ``item_club_swing_4``) attach
   ``item/<folder>/model/body/c00`` by its ``Have`` grip bone to the fighter's ``HaveR``
   hand bone (without inheriting animated hand-bone scale).

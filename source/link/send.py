@@ -1,4 +1,4 @@
-"""Open what is in the scene in SSBH Studio, exporting it first when that is needed."""
+"""Open what is in the scene in Ultimate Studio, exporting it first when that is needed."""
 import os
 import subprocess
 import sys
@@ -51,7 +51,7 @@ def _animated(context):
 
 
 def subjects(context):
-    """[(kind, datablock, label)] for everything in the scene that SSBH Studio can open."""
+    """[(kind, datablock, label)] for everything in the scene that Ultimate Studio can open."""
     from ..stage.light_nuanmb import find_stage_light_collection
     from ..stage.shpcanim import find_shpc_root
 
@@ -152,7 +152,7 @@ def set_target_folder(kind, block, folder, context):
 
 
 def is_read_only(folder, context):
-    """True inside the game dump set here or in SSBH Studio, or what was extracted from a data.arc.
+    """True inside the game dump set here or in Ultimate Studio, or what was extracted from a data.arc.
 
     Those are never written to.
     """
@@ -293,7 +293,7 @@ def export(operator, context, kind, block, folder, textures):
 # -- handing over ------------------------------------------------------------
 
 def studio_path():
-    """Where SSBH Studio is: the user's choice, else the copy that ran last."""
+    """Where Ultimate Studio is: the user's choice, else the copy that ran last."""
     for path in (load_state().get('link_studio_path'), protocol.read_record(protocol.STUDIO).get('exe')):
         if isinstance(path, str) and os.path.isfile(path):
             return path
@@ -310,7 +310,7 @@ def _launch(executable, paths):
 
 
 def hand_over(kind, block, path, context):
-    """Open ``path`` in SSBH Studio; returns a message to report."""
+    """Open ``path`` in Ultimate Studio; returns a message to report."""
     label = _model_label(block) if kind == 'MODEL' else os.path.basename(path)
     model = ''
     if kind == 'MODEL':
@@ -322,15 +322,15 @@ def hand_over(kind, block, path, context):
     window_focus.allow(protocol.read_record(protocol.STUDIO).get('pid'))
     try:
         protocol.send(protocol.STUDIO, {'action': 'open', 'kind': kind.lower(), 'paths': paths, 'model': model})
-        return f'Opened {label} in SSBH Studio'
+        return f'Opened {label} in Ultimate Studio'
     except protocol.NotRunning:
         _launch(studio_path(), [*([model] if model and model not in paths else []), *paths])
-        return f'Starting SSBH Studio with {label}'
+        return f'Starting Ultimate Studio with {label}'
 
 
 class SUB_OP_link_send(Operator):
     bl_idname = 'sub.link_send'
-    bl_label = 'Open in SSBH Studio'
+    bl_label = 'Open in Ultimate Studio'
     bl_options = {'REGISTER'}
 
     mode: EnumProperty(items=(('OPEN', 'Open', ''), ('EXPORT', 'Export and Open', ''),
@@ -342,15 +342,15 @@ class SUB_OP_link_send(Operator):
     textures: BoolProperty(name='Export textures', description='Also write a .nutexb for every texture on the model',
                            options={'SKIP_SAVE'})
     remember: BoolProperty(name="Don't ask again for this folder", options={'SKIP_SAVE'},
-                           description='Next time, export here and open SSBH Studio straight away')
+                           description='Next time, export here and open Ultimate Studio straight away')
 
     @classmethod
     def description(cls, _context, properties):
         if properties.mode == 'LAST':
-            return 'Open the files already on disk in SSBH Studio, without exporting'
+            return 'Open the files already on disk in Ultimate Studio, without exporting'
         if properties.mode == 'EXPORT':
-            return 'Export this again, even if it has no changes, and open it in SSBH Studio'
-        return ('Open this in SSBH Studio, or reload it if it is already open there. '
+            return 'Export this again, even if it has no changes, and open it in Ultimate Studio'
+        return ('Open this in Ultimate Studio, or reload it if it is already open there. '
                 'An animation without changes opens from its own file; anything else is exported first')
 
     @classmethod
@@ -453,7 +453,7 @@ class SUB_OP_link_send(Operator):
                 self.report({'ERROR'}, f'Export failed: {error}')
                 exported = False
             if not exported:
-                self.report({'ERROR'}, f'{label} was not opened in SSBH Studio because the export had errors')
+                self.report({'ERROR'}, f'{label} was not opened in Ultimate Studio because the export had errors')
                 return {'CANCELLED'}
             if folder != target_folder(kind, block, context):
                 set_target_folder(kind, block, folder, context)
@@ -469,7 +469,7 @@ class SUB_OP_link_send(Operator):
         try:
             self.report({'INFO'}, hand_over(kind, block, path, context))
         except (OSError, protocol.Refused) as error:
-            self.report({'ERROR'}, f'Could not open SSBH Studio: {error}')
+            self.report({'ERROR'}, f'Could not open Ultimate Studio: {error}')
             return {'CANCELLED'}
         return {'FINISHED'}
 
@@ -477,7 +477,7 @@ class SUB_OP_link_send(Operator):
 class SUB_OP_link_export_folder(Operator):
     bl_idname = 'sub.link_export_folder'
     bl_label = 'Use This Folder'
-    bl_description = 'Choose the folder this is exported to before it opens in SSBH Studio'
+    bl_description = 'Choose the folder this is exported to before it opens in Ultimate Studio'
 
     directory: StringProperty(subtype='DIR_PATH', options={'SKIP_SAVE'})
     filter_folder: BoolProperty(default=True, options={'HIDDEN'})
@@ -514,28 +514,28 @@ class SUB_OP_link_ask_again(Operator):
 
     def execute(self, _context):
         update_state(link_folders=None)
-        self.report({'INFO'}, 'Exports to SSBH Studio ask before replacing files again')
+        self.report({'INFO'}, 'Exports to Ultimate Studio ask before replacing files again')
         return {'FINISHED'}
 
 
 class SUB_OP_link_locate_studio(Operator):
     bl_idname = 'sub.link_locate_studio'
-    bl_label = 'Use This SSBH Studio'
-    bl_description = 'Choose the SSBH Studio program to open files with'
+    bl_label = 'Use This Program'
+    bl_description = 'Choose the Ultimate Studio program to open files with'
 
     filepath: StringProperty(subtype='FILE_PATH', options={'SKIP_SAVE'})
     filter_glob: StringProperty(default='*.exe' if sys.platform == 'win32' else '*', options={'HIDDEN'})
 
     def invoke(self, context, _event):
         self.filepath = studio_path()
-        self.report({'INFO'}, 'Choose the SSBH Studio program, then press Open in SSBH Studio again')
+        self.report({'INFO'}, 'Choose the Ultimate Studio program, then press Open in Ultimate Studio again')
         context.window_manager.fileselect_add(self)
         return {'RUNNING_MODAL'}
 
     def execute(self, _context):
         path = bpy.path.abspath(self.filepath)
         if not os.path.isfile(path):
-            self.report({'ERROR'}, 'Choose the SSBH Studio program file')
+            self.report({'ERROR'}, 'Choose the Ultimate Studio program file')
             return {'CANCELLED'}
         update_state(link_studio_path=path)
         self.report({'INFO'}, f'Files will open in {os.path.basename(path)}')
@@ -544,7 +544,7 @@ class SUB_OP_link_locate_studio(Operator):
 
 class SUB_MT_link(Menu):
     bl_idname = 'SUB_MT_link'
-    bl_label = 'SSBH Studio'
+    bl_label = 'Ultimate Studio'
 
     def draw(self, context):
         layout = self.layout
@@ -559,7 +559,7 @@ class SUB_MT_link(Menu):
         layout.separator()
         layout.operator('sub.link_export_folder', text='Change Export Folder...')
         layout.operator('sub.link_ask_again')
-        layout.operator('sub.link_locate_studio', text='Change SSBH Studio Location...')
+        layout.operator('sub.link_locate_studio', text='Change Ultimate Studio Location...')
 
 
 _ICONS = {'MODEL': 'ARMATURE_DATA', 'ANIM': 'ACTION', 'SWING': 'FORCE_WIND', 'LIGHT': 'LIGHT_SUN',
@@ -572,7 +572,7 @@ def load_icon():
     if bpy.app.background or _previews is not None:
         return
     _previews = previews.new()
-    icon = _previews.load('studio', os.path.join(os.path.dirname(__file__), 'ssbh_studio.png'), 'IMAGE')
+    icon = _previews.load('studio', os.path.join(os.path.dirname(__file__), 'ultimate_studio.png'), 'IMAGE')
     # Buttons draw a 32 px copy of the image, which Blender leaves empty with some startup files.
     width, height = icon.image_size
     size = 32

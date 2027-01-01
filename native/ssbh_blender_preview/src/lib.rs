@@ -1,6 +1,6 @@
 //! Offscreen Smash Ultimate renderer for Blender.
 //!
-//! Loads the same model folders as SSBH Studio (its `ssbh_wgpu`) and writes RGBA
+//! Loads the same model folders as Ultimate Studio (its `ssbh_wgpu`) and writes RGBA
 //! frames for a Python `RenderEngine` to blit. Pose comes from Blender bone
 //! world matrices, not from converting Blender meshes.
 
@@ -36,7 +36,7 @@ use wgpu::{
     RequestAdapterOptions, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
 };
 
-// Same format SSBH Studio uses for screenshots.
+// Same format Ultimate Studio uses for screenshots.
 const SURFACE_FORMAT: TextureFormat = TextureFormat::Rgba8UnormSrgb;
 /// Reads the output's sRGB bytes as they are, for the OpenGL share.
 const RAW_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
@@ -442,7 +442,7 @@ impl Preview {
             [0.0, 0.0, 0.0, 0.0],
             SURFACE_FORMAT,
         );
-        // SSBH Studio's defaults: shaded, with bloom and shadows.
+        // Ultimate Studio's defaults: shaded, with bloom and shadows.
         let settings = RenderSettings::default();
         renderer.update_render_settings(&queue, &settings);
         let output = create_output(&device, width, height);
@@ -784,7 +784,7 @@ impl Preview {
         self.lighting_serial += 1;
     }
 
-    /// `#replace_cubemap` for every material, as SSBH Studio's Stage Lighting window sets it.
+    /// `#replace_cubemap` for every material, as Ultimate Studio's Stage Lighting window sets it.
     fn load_stage_cube_map(&mut self, path: &Path) -> Result<(), String> {
         let nutexb = ssbh_wgpu::NutexbFile::read_from_file(path)
             .map_err(|e| format!("Failed to load cube map {}: {e}", path.display()))?;
@@ -1049,7 +1049,7 @@ impl Preview {
         Ok(())
     }
 
-    /// Same path SSBH Studio uses: animate_materials then upload uniforms.
+    /// Same path Ultimate Studio uses: animate_materials then upload uniforms.
     fn animate_model_materials(&mut self, model_index: usize, anim: &AnimData, frame: f32) {
         let (Some(matl), Some(render_model)) = (
             self.models.get(model_index).and_then(|m| m.find_matl()),

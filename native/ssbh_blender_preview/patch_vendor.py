@@ -1,4 +1,4 @@
-"""Apply the viewport's small renderer extensions to the pinned SSBH Studio vendor copy.
+"""Apply the viewport's small renderer extensions to the pinned Ultimate Studio vendor copy.
 
 Safe to run more than once. Every replacement must match exactly, so a renderer
 update that moves the code fails here instead of silently losing a feature.

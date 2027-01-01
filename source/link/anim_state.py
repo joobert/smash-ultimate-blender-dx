@@ -135,7 +135,7 @@ def mark_saved(context, obj, path):
     except Exception as error:
         # Never let this fail an import or export; the button just asks.
         action.pop(SAVED_KEY, None)
-        print(f'SSBH Studio link: could not record {path}: {error}')
+        print(f'Ultimate Studio link: could not record {path}: {error}')
 
 
 def mark_imported(context, obj, path):

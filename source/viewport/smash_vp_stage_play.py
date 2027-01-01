@@ -2,7 +2,7 @@
 
 A stage has dozens of moving models. Blender works out the pose of every one of them on each
 frame, only for Smash Viewport to draw them itself. While a stage model still plays the clip it
-was imported with, the renderer can read that file directly, like SSBH Studio does. The model's
+was imported with, the renderer can read that file directly, like Ultimate Studio does. The model's
 collection is hidden meanwhile, so Blender leaves it alone.
 
 An edit ends this at once: the model comes back to Blender, and is only handed over again when

@@ -33,7 +33,7 @@ start a run, poll its progress, cancel it, read the result as JSON, and free it.
 The request is JSON, and a buffer of 32-bit words holds mesh data and sampled poses.
 Animations are read from `.nuanmb` files, so testing hundreds of them does not involve Blender.
 
-`src/swing/auto/` is the engine of SSBH Studio's Auto Swing (`crates/ssbh_swing/src/auto`,
+`src/swing/auto/` is the engine of Ultimate Studio's Auto Swing (`crates/ssbu_swing/src/auto`,
 MIT, by the same authors), and `src/swing/animation.rs` is the part of `ssbh_wgpu` that poses a
 skeleton. Bring changes over from there and keep these additions for Blender:
 
@@ -42,8 +42,8 @@ skeleton. Bring changes over from there and keep these additions for Blender:
 - `Input::poses` and `Clip::from_poses`: the scene's animation, sampled in Blender.
 - `GroupReport::inputs`: the chains a report is about.
 
-`auto/reference.tsv` has the values of the vanilla chains. It is generated in SSBH Studio by
-`crates/ssbh_swing/examples/swing_reference.rs`.
+`auto/reference.tsv` has the values of the vanilla chains. It is generated in Ultimate Studio by
+`crates/ssbu_swing/examples/swing_reference.rs`.
 
 The headless Blender lifecycle test is `tests/swing/test_live_swing_physics_blender.py`, and the one for Auto Swing is
 `tests/swing/test_swing_auto_swing_blender.py`.

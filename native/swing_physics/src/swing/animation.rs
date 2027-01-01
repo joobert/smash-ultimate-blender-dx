@@ -1,5 +1,5 @@
 //! The pose of a skeleton while a `.nuanmb` file plays, with the helper bones of a
-//! `.nuhlpb` file. Taken from the MIT licensed `ssbh_wgpu` of SSBH Studio, without
+//! `.nuhlpb` file. Taken from the MIT licensed `ssbh_wgpu` of Ultimate Studio, without
 //! everything that only a renderer needs.
 use self::constraints::{apply_aim_constraint, apply_orient_constraint};
 use glam::{Mat4, Quat, Vec3};

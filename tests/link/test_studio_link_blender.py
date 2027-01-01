@@ -1,4 +1,4 @@
-"""Open files from SSBH Studio and send them back, with a socket standing in for Studio.
+"""Open files from Ultimate Studio and send them back, with a socket standing in for Studio.
 
 The parts that need a real model run on the first folder in SUB_TEST_MODEL_DIRS
 (game files can't be committed). Everything is done on a copy of it.
@@ -137,7 +137,7 @@ assert 'mine' not in rig and len(bpy.data.objects) == objects
 
 context.view_layer.objects.active = rig
 
-# Send it back: a listener plays SSBH Studio.
+# Send it back: a listener plays Ultimate Studio.
 studio = protocol.Listener(protocol.STUDIO, sys.executable)
 assert send.subject(context) == ('MODEL', rig, 'c00')
 assert drawn(send.draw_top_bar) == ['Open c00 in Studio', 'SUB_MT_link'] and not drawn(send.draw_top_bar, 'TOP')
@@ -155,7 +155,7 @@ for name, data in before.items():
     if name.endswith('.nutexb'):
         assert (mod / name).read_bytes() == data, f'{name} rewritten without asking'
 
-# The game dump is never written to, whether set here or in SSBH Studio.
+# The game dump is never written to, whether set here or in Ultimate Studio.
 record = protocol.read_record('studio')
 protocol._write_json(protocol.link_folder() / 'studio.json', {**record, 'read_only': [str(mod.parent)]})
 stamp = (mod / 'model.numshb').stat().st_mtime_ns
@@ -271,7 +271,7 @@ for name in sorted(names):
 rig.animation_data.action.name = 'my wait'
 assert send._anim_file_name(rig) == 'my wait.nuanmb'
 
-# With SSBH Studio closed, the files go on its command line, model first.
+# With Ultimate Studio closed, the files go on its command line, model first.
 studio.close()
 launched = []
 send._launch = lambda exe, paths: launched.append((exe, paths))

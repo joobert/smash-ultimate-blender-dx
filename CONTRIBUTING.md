@@ -83,7 +83,7 @@ source/
   anim/                      # Animation import/export, motion list, Loop Lab, layers, retargeting, pose tools
   core/                      # Preferences, properties, data.arc reading, registration, param labels, drag-drop, workflow options
   doctor/                    # Export Doctor checks & fixes
-  link/                      # Open in SSBH Studio / Open in Blender (keep protocol.py in step with SSBH Studio)
+  link/                      # Open in Ultimate Studio / Open in Blender (keep protocol.py in step with Ultimate Studio)
   model/                     # Model/mesh/material/texture/exo/flip.prc/helper-bone I/O
   rig/                       # Animation rig, IK/FK system, facial rig, components, finger sliders
   stage/                     # Stage import, lighting (.nuanmb) & camera tools

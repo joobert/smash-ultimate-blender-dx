@@ -106,10 +106,10 @@ pub fn arc_aim_rotation(
 mod tests {
     use super::*;
     #[test]
-    #[ignore = "set SSBH_SWING_NATIVE_TRACE to an arc=1 capture"]
+    #[ignore = "set SSBU_SWING_NATIVE_TRACE to an arc=1 capture"]
     fn local_native_arc_helper() {
         let trace: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(std::env::var("SSBH_SWING_NATIVE_TRACE").unwrap()).unwrap(),
+            &std::fs::read(std::env::var("SSBU_SWING_NATIVE_TRACE").unwrap()).unwrap(),
         )
         .unwrap();
         let first = trace["samples"]

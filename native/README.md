@@ -27,17 +27,17 @@ without these functions still works, only slower. Rebuild and replace the matchi
 ## Build
 
 1. Put `ssbh_wgpu` at `native/vendor/ssbh_wgpu`.
-   Copy `vendor/ssbh_wgpu` from an SSBH Studio checkout at the commit in
-   `native/ssbh_studio.rev`. The repository is private, so CI reads it with the
+   Copy `vendor/ssbh_wgpu` from an Ultimate Studio checkout at the commit in
+   `native/ssbu_studio.rev`. The repository is private, so CI reads it with the
    `SSBH_STUDIO_DEPLOY_KEY` secret, the private half of a read-only deploy key of
    that repository. To replace it, make a new key pair with `ssh-keygen -t ed25519`,
-   add the public half to SSBH Studio (Settings > Deploy keys, no write access) and
+   add the public half to Ultimate Studio (Settings > Deploy keys, no write access) and
    put the private half in this repository's secret. To copy that exact commit from
    a local checkout, run this from the addon folder:
 
    ```
    mkdir -p native/vendor
-   git -C ../ssbh_studio archive "$(cat native/ssbh_studio.rev)" vendor/ssbh_wgpu | tar -x -C native
+   git -C ../ultimate-studio archive "$(cat native/ssbu_studio.rev)" vendor/ssbh_wgpu | tar -x -C native
    ```
 2. A current nightly Rust, the toolchain CI uses. With an older default toolchain, build with `cargo +nightly build --release`.
 3. From `native/ssbh_blender_preview/`:
@@ -62,7 +62,7 @@ Do not commit `vendor/`, `target/`, or `*.reload.dll`. Do not put a
 machine-specific path in `Cargo.toml`.
 
 The patch step adds per-mesh transforms, pose uploads without the debug skeleton
-and opaque coverage, and shrinks render targets that only SSBH Studio's overlays
+and opaque coverage, and shrinks render targets that only Ultimate Studio's overlays
 use. It stops with an error if the renderer source changed underneath it. Use a
 local vendor copy, not a junction to another checkout. CI applies the same patch.
 

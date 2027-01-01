@@ -1,6 +1,6 @@
-"""How this add-on and SSBH Studio find and talk to each other.
+"""How this add-on and Ultimate Studio find and talk to each other.
 
-Pure Python (no bpy) so it can be tested outside Blender. SSBH Studio's side is
+Pure Python (no bpy) so it can be tested outside Blender. Ultimate Studio's side is
 ``src/core/blender_link.rs``; keep the two in step.
 
 Each running app listens on a random localhost port and writes a small record
@@ -14,7 +14,7 @@ one JSON line back. The token keeps web pages and other users of the computer,
 who can also reach localhost, from opening files here. When an app closes, its
 record stays with port 0, so the other one still knows how to start it.
 
-If Blender is closed, SSBH Studio leaves the request in ``blender-inbox.json``
+If Blender is closed, Ultimate Studio leaves the request in ``blender-inbox.json``
 and starts Blender, which reads it once this add-on loads.
 """
 import json
@@ -136,7 +136,7 @@ def _read_line(connection) -> bytes:
 
 
 def take_inbox():
-    """The request SSBH Studio left while Blender was closed, or None."""
+    """The request Ultimate Studio left while Blender was closed, or None."""
     path = link_folder() / 'blender-inbox.json'
     inbox = _read_json(path)
     if not inbox:
@@ -168,7 +168,7 @@ class Listener:
         self._record_lock = threading.Lock()
         self.claim()
         for target in (self._serve, self._watch_record):
-            threading.Thread(target=target, name='SSBH Studio link', daemon=True).start()
+            threading.Thread(target=target, name='Ultimate Studio link', daemon=True).start()
 
     def claim(self):
         _write_json(link_folder() / f'{self.app}.json', {

@@ -1,6 +1,6 @@
 """The names that players know stages by, for the folders of ``stage/`` in the game files.
 
-The folder names and stage names come from SSBH Studio's stage ID list (libc2-rs, MIT,
+The folder names and stage names come from Ultimate Studio's stage ID list (libc2-rs, MIT,
 Copyright (c) 2026 Smash Ultimate Research Group).
 """
 

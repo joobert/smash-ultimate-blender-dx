@@ -1,9 +1,9 @@
 name: Vendor ssbh_wgpu
-description: Copy SSBH Studio's renderer, at the commit in native/ssbh_studio.rev, to native/vendor and extend it
+description: Copy Ultimate Studio's renderer, at the commit in native/ssbu_studio.rev, to native/vendor and extend it
 
 inputs:
   ssh-key:
-    description: Private half of a read-only deploy key of the private joobert/ssbh_studio repository
+    description: Private half of a read-only deploy key of the private joobert/ultimate-studio repository
     required: true
 
 runs:
@@ -20,20 +20,20 @@ runs:
           echo "::error::Add the SSBH_STUDIO_DEPLOY_KEY secret (see native/README.md)."
           exit 1
         fi
-        echo "rev=$(tr -d '[:space:]' < native/ssbh_studio.rev)" >> "$GITHUB_OUTPUT"
+        echo "rev=$(tr -d '[:space:]' < native/ssbu_studio.rev)" >> "$GITHUB_OUTPUT"
     - uses: actions/checkout@v4
       with:
-        repository: joobert/ssbh_studio
+        repository: joobert/ultimate-studio
         ref: ${{ steps.studio.outputs.rev }}
         ssh-key: ${{ inputs.ssh-key }}
         persist-credentials: false
-        path: native/vendor/ssbh_studio
+        path: native/vendor/ssbu_studio
         sparse-checkout: vendor/ssbh_wgpu
     - name: Apply viewport renderer extensions
       shell: bash
       run: |
         set -euo pipefail
         rm -rf native/vendor/ssbh_wgpu
-        mv native/vendor/ssbh_studio/vendor/ssbh_wgpu native/vendor/ssbh_wgpu
-        rm -rf native/vendor/ssbh_studio
+        mv native/vendor/ssbu_studio/vendor/ssbh_wgpu native/vendor/ssbh_wgpu
+        rm -rf native/vendor/ssbu_studio
         python native/ssbh_blender_preview/patch_vendor.py
